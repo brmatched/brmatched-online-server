@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: brmatched-online
+    runtime: node
+    plan: free
+    buildCommand: ""
+    startCommand: node server.js
+    healthCheckPath: /api/health
+    envVars:
+      - key: SERVE_STATIC
+        value: "false"

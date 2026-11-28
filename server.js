@@ -1,0 +1,655 @@
+'use strict';
+/* ==========================================================================
+   BRMATCHED — Servidor de Salas Multiplayer Online (v3.0)
+   Node.js >= 18 • Zero dependências externas • Pronto para Local/LAN e Render/Railway
+   Protocolo: REST + Server-Sent Events (SSE) em tempo real com privacidade de mão.
+   ========================================================================== */
+
+const http = require('node:http');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
+const { URL } = require('node:url');
+
+const PORT = Number(process.env.PORT || 8787);
+const HOST = process.env.HOST || '0.0.0.0';
+const APP_ROOT = path.resolve(__dirname, '..');
+const SERVE_STATIC = process.env.SERVE_STATIC !== 'false';
+const ROOM_TTL_MS = 1000 * 60 * 90; // 90 min de inatividade
+
+const SAFE_STATIC_EXT = new Set([
+  '.html', '.css', '.js', '.json', '.png', '.jpg', '.jpeg', '.webp', '.svg', '.mp3', '.ogg', '.wav', '.ico'
+]);
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.svg': 'image/svg+xml',
+  '.mp3': 'audio/mpeg',
+  '.ogg': 'audio/ogg',
+  '.wav': 'audio/wav',
+  '.ico': 'image/x-icon',
+};
+
+const VALID_MAPS = new Set([
+  'marmoreal', 'sarpedon', 'floresta_sherwood', 'yukon', 'soho', 'mansao_baskerville'
+]);
+const VALID_HEROES = new Set([
+  'medusa', 'arthur', 'alice', 'sinbad', 'bigfoot', 'robinhood',
+  'sherlock', 'dracula', 'invisible', 'jekyll'
+]);
+
+/** @type {Map<string, any>} */
+const rooms = new Map();
+const rateMap = new Map();
+
+function randomCode() {
+  // Sem caracteres ambíguos (0/O/1/I/L)
+  const alphabet = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+  let code = '';
+  for (let i = 0; i < 6; i++) code += alphabet[crypto.randomInt(alphabet.length)];
+  return code;
+}
+
+function randomToken() {
+  return crypto.randomBytes(24).toString('hex');
+}
+
+function sanitizeName(name, fallback) {
+  const clean = String(name || '').replace(/[\r\n\t<>]/g, '').trim().slice(0, 22);
+  return clean || fallback;
+}
+
+function corsHeaders(req) {
+  const origin = req.headers.origin;
+  return {
+    'Access-Control-Allow-Origin': origin && origin !== 'null' ? origin : '*',
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+    'Access-Control-Max-Age': '86400',
+    'X-Content-Type-Options': 'nosniff',
+  };
+}
+
+function sendJson(req, res, status, payload) {
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    ...corsHeaders(req),
+  });
+  res.end(JSON.stringify(payload));
+}
+
+function checkRate(req, res, bucket, maxPerMin) {
+  const ip = req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.socket.remoteAddress || 'local';
+  const key = `${bucket}:${ip}`;
+  const now = Date.now();
+  let rec = rateMap.get(key);
+  if (!rec || now - rec.t > 60000) { rec = { t: now, n: 0 }; rateMap.set(key, rec); }
+  if (++rec.n > maxPerMin) {
+    sendJson(req, res, 429, { error: 'Muitas requisições. Aguarde alguns segundos.' });
+    return true;
+  }
+  if (rateMap.size > 4000) {
+    for (const [k, v] of rateMap) if (now - v.t > 60000) rateMap.delete(k);
+  }
+  return false;
+}
+
+async function readBody(req, maxBytes = 512 * 1024) {
+  let raw = '';
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > maxBytes) {
+      const err = new Error('Payload excede o limite permitido.');
+      err.status = 413;
+      throw err;
+    }
+    raw += chunk.toString('utf8');
+  }
+  if (!raw.trim()) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error();
+    return parsed;
+  } catch {
+    const err = new Error('JSON inválido.');
+    err.status = 400;
+    throw err;
+  }
+}
+
+function deepClone(v) {
+  return v == null ? v : JSON.parse(JSON.stringify(v));
+}
+
+function maskFighterPrivate(fighter, allowRevealHand = false) {
+  if (!fighter) return fighter;
+  const copy = deepClone(fighter);
+  if (!allowRevealHand && Array.isArray(copy.hand)) {
+    copy.hand = copy.hand.map((_, idx) => ({ hidden: true, hiddenIndex: idx, name: 'Carta Oculta', type: 'HIDDEN', val: 0, boost: 0 }));
+  }
+  if (Array.isArray(copy.deck)) {
+    copy.deck = copy.deck.map((_, idx) => ({ hidden: true, hiddenIndex: idx, name: 'Baralho', type: 'HIDDEN', val: 0, boost: 0 }));
+  }
+  return copy;
+}
+
+/**
+ * Gera a visão segura do estado de partida para um assento específico (1 ou 2).
+ * Garante que nenhum jogador receba as cartas reais da mão/baralho do adversário,
+ * exceto quando há revelação legítima ativa (ex.: Métodos de Estudo / Eliminar o Impossível).
+ */
+function buildStateForSeat(room, seat) {
+  if (!room.gameState) return null;
+  const st = deepClone(room.gameState);
+  const revealForSeat = st.revealHandToSeat === seat;
+  if (seat === 1) {
+    st.fighter2 = maskFighterPrivate(st.fighter2, revealForSeat);
+  } else {
+    st.fighter1 = maskFighterPrivate(st.fighter1, revealForSeat);
+  }
+  // Carta de ataque comprometida oculta para o defensor enquanto escolhe defesa
+  if (st.interactionState === 'DEFEND_SELECT_CARD') {
+    const attackerSeat = st.activePlayer === 1 ? 1 : 2;
+    if (seat !== attackerSeat) {
+      if (st.pendingAttackCard) {
+        st.pendingAttackCard = { hidden: true, name: 'Carta Oculta', type: 'HIDDEN', val: 0, boost: 0 };
+      }
+      if (st.pendingArthurBoostCard) {
+        st.pendingArthurBoostCard = { hidden: true, name: 'Reforço Oculto', type: 'HIDDEN', val: 0, boost: 0 };
+      }
+    }
+  }
+  return st;
+}
+
+/**
+ * Mescla o estado enviado por um jogador mantendo intactas as cartas reais
+ * (hand e deck) do adversário armazenadas no servidor.
+ */
+function mergeGameState(room, senderSeat, incomingState, opponentOps = []) {
+  const prev = room.gameState;
+  const next = deepClone(incomingState);
+  const oppKey = senderSeat === 1 ? 'fighter2' : 'fighter1';
+  const myKey = senderSeat === 1 ? 'fighter1' : 'fighter2';
+
+  if (prev && prev[oppKey] && next[oppKey]) {
+    const incomingOppHand = Array.isArray(next[oppKey].hand) ? next[oppKey].hand : [];
+    const incomingOppDeck = Array.isArray(next[oppKey].deck) ? next[oppKey].deck : [];
+    const oppHandMasked = incomingOppHand.some(c => c && c.hidden);
+    const oppDeckMasked = incomingOppDeck.some(c => c && c.hidden);
+
+    // Restaura a mão real do adversário caso o remetente só tivesse a versão mascarada
+    let realOppHand = oppHandMasked ? deepClone(prev[oppKey].hand || []) : incomingOppHand;
+    let realOppDeck = oppDeckMasked ? deepClone(prev[oppKey].deck || []) : incomingOppDeck;
+
+    // Aplica operações explícitas no adversário (ex.: compra, descarte aleatório ou por índice)
+    if (Array.isArray(opponentOps)) {
+      for (const op of opponentOps) {
+        if (!op || typeof op !== 'object') continue;
+        if (op.type === 'draw') {
+          const count = Math.max(0, Math.min(10, Number(op.count) || 1));
+          for (let i = 0; i < count; i++) {
+            if (realOppDeck.length) realOppHand.push(realOppDeck.pop());
+          }
+        } else if (op.type === 'discardIndex' && Number.isInteger(op.index) && realOppHand[op.index]) {
+          const removed = realOppHand.splice(op.index, 1)[0];
+          next[oppKey].discard = Array.isArray(next[oppKey].discard) ? next[oppKey].discard : [];
+          if (!next[oppKey].discard.some(c => c && c.name === removed.name && c === removed)) {
+            next[oppKey].discard.push(removed);
+          }
+        } else if (op.type === 'discardRandom' && realOppHand.length) {
+          const idx = crypto.randomInt(realOppHand.length);
+          const removed = realOppHand.splice(idx, 1)[0];
+          next[oppKey].discard = Array.isArray(next[oppKey].discard) ? next[oppKey].discard : [];
+          next[oppKey].discard.push(removed);
+          next.lastServerRandomDiscard = removed;
+        }
+      }
+    }
+
+    // Reconcilia contagem se o remetente tinha versão mascarada mas o tamanho do baralho mudou (ex.: compra em efeito)
+    if (oppHandMasked && oppDeckMasked && (!opponentOps || !opponentOps.length)) {
+      const prevDeckLen = (prev[oppKey].deck || []).length;
+      const diffDraw = prevDeckLen - incomingOppDeck.length;
+      if (diffDraw > 0 && diffDraw <= 10) {
+        for (let i = 0; i < diffDraw; i++) {
+          if (realOppDeck.length) realOppHand.push(realOppDeck.pop());
+        }
+      }
+    }
+
+    next[oppKey].hand = realOppHand;
+    next[oppKey].deck = realOppDeck;
+  }
+
+  // Preserva carta oculta do atacante quando o defensor envia sua escolha de defesa
+  if (prev && prev.pendingAttackCard && next.pendingAttackCard?.hidden) {
+    next.pendingAttackCard = deepClone(prev.pendingAttackCard);
+  }
+  if (prev && prev.pendingArthurBoostCard && next.pendingArthurBoostCard?.hidden) {
+    next.pendingArthurBoostCard = deepClone(prev.pendingArthurBoostCard);
+  }
+
+  // Valida que a mão do remetente não venha mascarada por engano
+  if (prev && prev[myKey] && Array.isArray(next[myKey]?.hand) && next[myKey].hand.some(c => c && c.hidden)) {
+    next[myKey].hand = deepClone(prev[myKey].hand || []);
+  }
+
+  return next;
+}
+
+function publicRoomView(room, seat) {
+  return {
+    code: room.code,
+    phase: room.phase, // 'LOBBY' | 'PLAYING' | 'FINISHED'
+    mapId: room.mapId,
+    revision: room.revision,
+    matchSeed: room.matchSeed,
+    createdAt: room.createdAt,
+    updatedAt: room.updatedAt,
+    yourSeat: seat,
+    players: [1, 2].map(s => {
+      const p = room.players[s];
+      return p ? {
+        seat: s,
+        name: p.name,
+        heroId: p.heroId,
+        ready: !!p.ready,
+        connected: p.clients.size > 0,
+        rematchVote: !!p.rematchVote,
+      } : null;
+    }),
+    chat: room.chat.slice(-40),
+    gameState: buildStateForSeat(room, seat),
+  };
+}
+
+function sendSse(res, event, data) {
+  if (!res || res.writableEnded || res.destroyed) return;
+  res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+}
+
+function broadcastRoom(room, event = 'room') {
+  room.updatedAt = Date.now();
+  for (const seat of [1, 2]) {
+    const player = room.players[seat];
+    if (!player) continue;
+    const payload = publicRoomView(room, seat);
+    for (const res of player.clients) {
+      sendSse(res, event, payload);
+    }
+  }
+}
+
+function getAuthRoom(req, code, queryToken = null) {
+  const cleanCode = String(code || '').toUpperCase().trim();
+  const room = rooms.get(cleanCode);
+  if (!room) {
+    const err = new Error('Sala não encontrada ou expirada.');
+    err.status = 404;
+    throw err;
+  }
+  let token = queryToken;
+  if (!token) {
+    const m = String(req.headers.authorization || '').match(/^Bearer\s+([a-f0-9]{48})$/i);
+    token = m ? m[1] : null;
+  }
+  if (!token) {
+    const err = new Error('Token de acesso ausente.');
+    err.status = 401;
+    throw err;
+  }
+  const seat = room.players[1]?.token === token ? 1 : (room.players[2]?.token === token ? 2 : 0);
+  if (!seat) {
+    const err = new Error('Token inválido para esta sala.');
+    err.status = 403;
+    throw err;
+  }
+  return { room, seat, player: room.players[seat] };
+}
+
+function serveStatic(req, res, u) {
+  if (!SERVE_STATIC) {
+    if (u.pathname === '/' && (req.method === 'GET' || req.method === 'HEAD')) {
+      return sendJson(req, res, 200, {
+        ok: true,
+        service: 'brmatched-online',
+        version: '3.0.0',
+        mode: 'api',
+        roomsActive: rooms.size,
+        health: '/api/health',
+      });
+    }
+    return sendJson(req, res, 404, { error: 'Servidor em modo API.' });
+  }
+  if (req.method !== 'GET' && req.method !== 'HEAD') return sendJson(req, res, 405, { error: 'Método não permitido.' });
+  let decoded;
+  try { decoded = decodeURIComponent(u.pathname); } catch { return sendJson(req, res, 400, { error: 'Caminho inválido.' }); }
+  if (decoded.includes('\0') || decoded.includes('\\') || decoded.split('/').includes('..')) {
+    return sendJson(req, res, 403, { error: 'Acesso negado.' });
+  }
+  const rel = decoded === '/' ? 'index.html' : decoded.replace(/^\/+/, '');
+  const parts = rel.split('/');
+  if (parts.some(x => !x || x.startsWith('.')) || ['multiplayer-server', 'server', 'scripts', 'testes', 'node_modules', 'electron', 'dist-beta-2.0'].includes(parts[0])) {
+    return sendJson(req, res, 404, { error: 'Arquivo não encontrado.' });
+  }
+  const ext = path.extname(rel).toLowerCase();
+  if (!SAFE_STATIC_EXT.has(ext)) return sendJson(req, res, 404, { error: 'Arquivo não encontrado.' });
+  const abs = path.resolve(APP_ROOT, rel);
+  if (!abs.startsWith(APP_ROOT + path.sep)) return sendJson(req, res, 403, { error: 'Acesso negado.' });
+  fs.stat(abs, (err, st) => {
+    if (err || !st.isFile()) return sendJson(req, res, 404, { error: 'Arquivo não encontrado.' });
+    res.writeHead(200, {
+      'Content-Type': MIME[ext] || 'application/octet-stream',
+      'Cache-Control': rel.endsWith('.html') ? 'no-cache' : 'public, max-age=120',
+      ...corsHeaders(req),
+    });
+    if (req.method === 'HEAD') return res.end();
+    fs.createReadStream(abs).pipe(res);
+  });
+}
+
+function cleanupExpiredRooms() {
+  const now = Date.now();
+  for (const [code, room] of rooms) {
+    const activeConns = (room.players[1]?.clients.size || 0) + (room.players[2]?.clients.size || 0);
+    if (activeConns === 0 && now - room.updatedAt > ROOM_TTL_MS) {
+      rooms.delete(code);
+    }
+  }
+}
+
+function createOnlineServer() {
+  const cleanupTimer = setInterval(cleanupExpiredRooms, 1000 * 60 * 5);
+  cleanupTimer.unref?.();
+
+  const server = http.createServer(async (req, res) => {
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, corsHeaders(req));
+      res.end();
+      return;
+    }
+
+    const u = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+    if (!u.pathname.startsWith('/api/')) {
+      return serveStatic(req, res, u);
+    }
+
+    try {
+      // Saúde do servidor
+      if (req.method === 'GET' && u.pathname === '/api/health') {
+        let connectedPlayers = 0;
+        for (const r of rooms.values()) {
+          connectedPlayers += (r.players[1]?.clients.size ? 1 : 0) + (r.players[2]?.clients.size ? 1 : 0);
+        }
+        return sendJson(req, res, 200, {
+          ok: true,
+          service: 'brmatched-online',
+          version: '3.0.0',
+          roomsActive: rooms.size,
+          connectedPlayers,
+          heroesCount: VALID_HEROES.size,
+          mapsCount: VALID_MAPS.size,
+        });
+      }
+
+      // Criar nova sala
+      if (req.method === 'POST' && u.pathname === '/api/rooms') {
+        if (checkRate(req, res, 'create', 30)) return;
+        const data = await readBody(req, 4096);
+        let code = randomCode();
+        while (rooms.has(code)) code = randomCode();
+        const token = randomToken();
+        const name = sanitizeName(data.playerName, 'Jogador 1');
+        const room = {
+          code,
+          phase: 'LOBBY',
+          mapId: VALID_MAPS.has(data.mapId) ? data.mapId : 'soho',
+          revision: 0,
+          matchSeed: crypto.randomInt(1, 2147483640),
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+          players: {
+            1: { seat: 1, name, token, heroId: VALID_HEROES.has(data.heroId) ? data.heroId : 'sherlock', ready: false, rematchVote: false, clients: new Set() },
+            2: null,
+          },
+          chat: [{ id: 1, seat: 0, author: 'Sistema', text: `Sala ${code} criada por ${name}. Compartilhe o código com o adversário!`, at: Date.now() }],
+          gameState: null,
+        };
+        rooms.set(code, room);
+        return sendJson(req, res, 201, {
+          roomCode: code,
+          seat: 1,
+          token,
+          room: publicRoomView(room, 1),
+        });
+      }
+
+      // Entrar numa sala pelo código
+      if (req.method === 'POST' && u.pathname === '/api/rooms/join') {
+        if (checkRate(req, res, 'join', 40)) return;
+        const data = await readBody(req, 4096);
+        const code = String(data.roomCode || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+        const room = rooms.get(code);
+        if (!room) return sendJson(req, res, 404, { error: 'Sala não encontrada. Confira o código de 6 letras/números.' });
+        if (room.players[2]) return sendJson(req, res, 409, { error: 'Esta sala já está cheia (2/2 jogadores).' });
+        const token = randomToken();
+        const name = sanitizeName(data.playerName, 'Jogador 2');
+        const defaultHero = room.players[1].heroId === 'dracula' ? 'sherlock' : 'dracula';
+        room.players[2] = {
+          seat: 2,
+          name,
+          token,
+          heroId: VALID_HEROES.has(data.heroId) ? data.heroId : defaultHero,
+          ready: false,
+          rematchVote: false,
+          clients: new Set(),
+        };
+        room.chat.push({ id: room.chat.length + 1, seat: 0, author: 'Sistema', text: `${name} entrou na sala!`, at: Date.now() });
+        broadcastRoom(room, 'room');
+        return sendJson(req, res, 200, {
+          roomCode: code,
+          seat: 2,
+          token,
+          room: publicRoomView(room, 2),
+        });
+      }
+
+      // Rotas de uma sala específica: /api/rooms/:code/(events|state|lobby|sync|chat|rematch|leave)
+      const m = u.pathname.match(/^\/api\/rooms\/([A-Z0-9]{6})(?:\/(events|lobby|sync|chat|rematch|leave))?$/i);
+      if (!m) return sendJson(req, res, 404, { error: 'Rota não encontrada.' });
+      const [, rawCode, action] = m;
+
+      // SSE stream em tempo real
+      if (action === 'events' && req.method === 'GET') {
+        const { room, seat, player } = getAuthRoom(req, rawCode, u.searchParams.get('token'));
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-store, no-transform',
+          'Connection': 'keep-alive',
+          'X-Accel-Buffering': 'no',
+          ...corsHeaders(req),
+        });
+        res.write(': connected\n\n');
+        player.clients.add(res);
+        // Envia snapshot atual imediato e avisa o oponente da conexão
+        sendSse(res, 'room', publicRoomView(room, seat));
+        broadcastRoom(room, 'peer');
+
+        const ping = setInterval(() => {
+          if (!res.destroyed && !res.writableEnded) res.write(': ping\n\n');
+        }, 20000);
+
+        let closed = false;
+        const onClose = () => {
+          if (closed) return;
+          closed = true;
+          clearInterval(ping);
+          player.clients.delete(res);
+          broadcastRoom(room, 'peer');
+        };
+        req.on('close', onClose);
+        req.on('error', onClose);
+        return;
+      }
+
+      // GET estado atual da sala (para reconexão / fallback)
+      if (!action && req.method === 'GET') {
+        const { room, seat } = getAuthRoom(req, rawCode);
+        return sendJson(req, res, 200, { room: publicRoomView(room, seat) });
+      }
+
+      // Ações de Lobby (escolher herói, mapa, pronto, iniciar partida)
+      if (action === 'lobby' && req.method === 'POST') {
+        if (checkRate(req, res, 'lobby', 120)) return;
+        const { room, seat, player } = getAuthRoom(req, rawCode);
+        const data = await readBody(req, 64 * 1024);
+        if (room.phase !== 'LOBBY' && data.type !== 'start') {
+          return sendJson(req, res, 409, { error: 'A partida já está em andamento.' });
+        }
+        if (typeof data.playerName === 'string' && data.playerName.trim()) {
+          player.name = sanitizeName(data.playerName, player.name);
+        }
+        if (data.heroId && VALID_HEROES.has(data.heroId)) {
+          player.heroId = data.heroId;
+          player.ready = false;
+        }
+        if (data.mapId && VALID_MAPS.has(data.mapId)) {
+          if (seat !== 1) return sendJson(req, res, 403, { error: 'Apenas o criador da sala pode trocar o mapa.' });
+          room.mapId = data.mapId;
+        }
+        if (typeof data.ready === 'boolean') {
+          player.ready = data.ready;
+        }
+        if (data.type === 'start') {
+          if (seat !== 1) return sendJson(req, res, 403, { error: 'Apenas o criador da sala inicia a partida.' });
+          if (!room.players[2]) return sendJson(req, res, 409, { error: 'Aguarde o Jogador 2 entrar na sala.' });
+          if (!room.players[1].ready || !room.players[2].ready) {
+            return sendJson(req, res, 409, { error: 'Ambos os jogadores precisam marcar PRONTO antes de iniciar.' });
+          }
+          room.phase = 'PLAYING';
+          room.revision = 1;
+          room.matchSeed = crypto.randomInt(1, 2147483640);
+          room.players[1].rematchVote = false;
+          room.players[2].rematchVote = false;
+          if (data.initialState && typeof data.initialState === 'object') {
+            room.gameState = deepClone(data.initialState);
+          } else {
+            room.gameState = null;
+          }
+          room.chat.push({ id: room.chat.length + 1, seat: 0, author: 'Sistema', text: '⚔️ Partida iniciada! Boa sorte aos duelistas!', at: Date.now() });
+          broadcastRoom(room, 'start');
+          return sendJson(req, res, 200, { ok: true, room: publicRoomView(room, seat) });
+        }
+        broadcastRoom(room, 'room');
+        return sendJson(req, res, 200, { ok: true, room: publicRoomView(room, seat) });
+      }
+
+      // Sincronização do estado da partida com máscara de privacidade
+      if (action === 'sync' && req.method === 'POST') {
+        if (checkRate(req, res, 'sync', 360)) return;
+        const { room, seat } = getAuthRoom(req, rawCode);
+        const data = await readBody(req, 512 * 1024);
+        if (room.phase !== 'PLAYING' && room.phase !== 'FINISHED') {
+          return sendJson(req, res, 409, { error: 'A sala não está em partida ativa.' });
+        }
+        if (!data.state || typeof data.state !== 'object') {
+          return sendJson(req, res, 400, { error: 'Estado da partida ausente.' });
+        }
+        const expectedRev = Number(data.baseRevision);
+        if (Number.isInteger(expectedRev) && expectedRev < room.revision) {
+          return sendJson(req, res, 409, {
+            error: 'Estado desatualizado. Sincronizando versão mais recente.',
+            room: publicRoomView(room, seat),
+          });
+        }
+        room.gameState = mergeGameState(room, seat, data.state, data.opponentOps || []);
+        room.gameState.lastActorSeat = seat;
+        room.gameState.lastEvent = data.eventLabel || '';
+        room.revision += 1;
+        if (room.gameState.isGameOver) room.phase = 'FINISHED';
+        broadcastRoom(room, 'state');
+        return sendJson(req, res, 200, { ok: true, revision: room.revision, room: publicRoomView(room, seat) });
+      }
+
+      // Chat rápido da sala
+      if (action === 'chat' && req.method === 'POST') {
+        if (checkRate(req, res, 'chat', 60)) return;
+        const { room, seat, player } = getAuthRoom(req, rawCode);
+        const data = await readBody(req, 2048);
+        const text = String(data.text || '').replace(/[\r\n\t<>]/g, '').trim().slice(0, 160);
+        if (!text) return sendJson(req, res, 400, { error: 'Mensagem vazia.' });
+        room.chat.push({ id: room.chat.length + 1, seat, author: player.name, text, at: Date.now() });
+        if (room.chat.length > 60) room.chat.splice(0, room.chat.length - 60);
+        broadcastRoom(room, 'chat');
+        return sendJson(req, res, 200, { ok: true });
+      }
+
+      // Revanche (volta para o lobby ou reinicia quando ambos votam)
+      if (action === 'rematch' && req.method === 'POST') {
+        const { room, seat, player } = getAuthRoom(req, rawCode);
+        player.rematchVote = true;
+        room.chat.push({ id: room.chat.length + 1, seat: 0, author: 'Sistema', text: `${player.name} pediu revanche!`, at: Date.now() });
+        if (room.players[1]?.rematchVote && room.players[2]?.rematchVote) {
+          room.phase = 'LOBBY';
+          room.gameState = null;
+          room.revision += 1;
+          room.players[1].ready = false;
+          room.players[2].ready = false;
+          room.players[1].rematchVote = false;
+          room.players[2].rematchVote = false;
+          room.chat.push({ id: room.chat.length + 1, seat: 0, author: 'Sistema', text: '🔄 Revanche aceita! Escolham os heróis no lobby.', at: Date.now() });
+        }
+        broadcastRoom(room, 'room');
+        return sendJson(req, res, 200, { ok: true, room: publicRoomView(room, seat) });
+      }
+
+      // Sair da sala
+      if (action === 'leave' && req.method === 'POST') {
+        const { room, seat, player } = getAuthRoom(req, rawCode);
+        room.chat.push({ id: room.chat.length + 1, seat: 0, author: 'Sistema', text: `${player.name} saiu da sala.`, at: Date.now() });
+        if (seat === 1) {
+          // Encerra a sala se o anfitrião sair
+          for (const p of [room.players[1], room.players[2]]) {
+            if (!p) continue;
+            for (const c of p.clients) { sendSse(c, 'closed', { reason: 'O criador encerrou a sala.' }); c.end(); }
+          }
+          rooms.delete(room.code);
+        } else {
+          for (const c of player.clients) c.end();
+          room.players[2] = null;
+          room.phase = 'LOBBY';
+          room.gameState = null;
+          if (room.players[1]) room.players[1].ready = false;
+          broadcastRoom(room, 'room');
+        }
+        return sendJson(req, res, 200, { ok: true });
+      }
+
+      return sendJson(req, res, 405, { error: 'Método não permitido.' });
+    } catch (err) {
+      return sendJson(req, res, err.status || 500, { error: err.status ? err.message : 'Erro interno do servidor.' });
+    }
+  });
+
+  server.on('close', () => clearInterval(cleanupTimer));
+  return server;
+}
+
+if (require.main === module) {
+  const srv = createOnlineServer();
+  srv.listen(PORT, HOST, () => {
+    console.log(`🌐 BRMATCHED Online Server v3.0 ativo em http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT}`);
+    console.log(`   Health check: http://localhost:${PORT}/api/health`);
+  });
+}
+
+module.exports = { createOnlineServer, rooms };

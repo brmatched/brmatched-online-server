@@ -1,0 +1,12 @@
+{
+  "name": "brmatched-online-server",
+  "version": "3.0.0",
+  "description": "Servidor de salas multiplayer online do BRMATCHED (Zero dependencias, REST + SSE).",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
