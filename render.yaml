@@ -3,7 +3,7 @@ services:
     name: brmatched-online
     runtime: node
     plan: free
-    buildCommand: ""
+    buildCommand: node --version
     startCommand: node server.js
     healthCheckPath: /api/health
     envVars:
