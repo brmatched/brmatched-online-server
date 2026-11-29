@@ -1,8 +1,9 @@
 'use strict';
 /* ==========================================================================
-   BRMATCHED — Servidor de Salas Multiplayer Online (v3.0)
+   BRMATCHED — Servidor de Salas Multiplayer Online (v4.0)
    Node.js >= 18 • Zero dependências externas • Pronto para Local/LAN e Render/Railway
    Protocolo: REST + Server-Sent Events (SSE) em tempo real com privacidade de mão.
+   Suporta todos os 12 heróis e 7 arenas do Beta 4.0 (incl. Beowulf, Chapeuzinho e Heorot).
    ========================================================================== */
 
 const http = require('node:http');
@@ -37,11 +38,11 @@ const MIME = {
 };
 
 const VALID_MAPS = new Set([
-  'marmoreal', 'sarpedon', 'floresta_sherwood', 'yukon', 'soho', 'mansao_baskerville'
+  'marmoreal', 'sarpedon', 'floresta_sherwood', 'yukon', 'soho', 'mansao_baskerville', 'heorot'
 ]);
 const VALID_HEROES = new Set([
   'medusa', 'arthur', 'alice', 'sinbad', 'bigfoot', 'robinhood',
-  'sherlock', 'dracula', 'invisible', 'jekyll'
+  'sherlock', 'dracula', 'invisible', 'jekyll', 'beowulf', 'littlered'
 ]);
 
 /** @type {Map<string, any>} */
@@ -322,7 +323,7 @@ function serveStatic(req, res, u) {
       return sendJson(req, res, 200, {
         ok: true,
         service: 'brmatched-online',
-        version: '3.0.0',
+        version: '4.0.0',
         mode: 'api',
         roomsActive: rooms.size,
         health: '/api/health',
@@ -393,7 +394,7 @@ function createOnlineServer() {
         return sendJson(req, res, 200, {
           ok: true,
           service: 'brmatched-online',
-          version: '3.0.0',
+          version: '4.0.0',
           roomsActive: rooms.size,
           connectedPlayers,
           heroesCount: VALID_HEROES.size,
@@ -647,7 +648,7 @@ function createOnlineServer() {
 if (require.main === module) {
   const srv = createOnlineServer();
   srv.listen(PORT, HOST, () => {
-    console.log(`🌐 BRMATCHED Online Server v3.0 ativo em http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT}`);
+    console.log(`🌐 BRMATCHED Online Server v4.0 ativo em http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT}`);
     console.log(`   Health check: http://localhost:${PORT}/api/health`);
   });
 }
