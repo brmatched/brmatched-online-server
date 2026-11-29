@@ -44,6 +44,11 @@ const VALID_HEROES = new Set([
   'medusa', 'arthur', 'alice', 'sinbad', 'bigfoot', 'robinhood',
   'sherlock', 'dracula', 'invisible', 'jekyll', 'beowulf', 'littlered'
 ]);
+function pickRandomFromSet(set, exclude = null) {
+  const arr = [...set].filter((x) => x !== exclude);
+  const pool = arr.length ? arr : [...set];
+  return pool[crypto.randomInt(pool.length)];
+}
 
 /** @type {Map<string, any>} */
 const rooms = new Map();
@@ -519,11 +524,11 @@ function createOnlineServer() {
         if (typeof data.playerName === 'string' && data.playerName.trim()) {
           player.name = sanitizeName(data.playerName, player.name);
         }
-        if (data.heroId && VALID_HEROES.has(data.heroId)) {
+        if (data.heroId && (VALID_HEROES.has(data.heroId) || data.heroId === 'random')) {
           player.heroId = data.heroId;
           player.ready = false;
         }
-        if (data.mapId && VALID_MAPS.has(data.mapId)) {
+        if (data.mapId && (VALID_MAPS.has(data.mapId) || data.mapId === 'random')) {
           if (seat !== 1) return sendJson(req, res, 403, { error: 'Apenas o criador da sala pode trocar o mapa.' });
           room.mapId = data.mapId;
         }
@@ -535,6 +540,22 @@ function createOnlineServer() {
           if (!room.players[2]) return sendJson(req, res, 409, { error: 'Aguarde o Jogador 2 entrar na sala.' });
           if (!room.players[1].ready || !room.players[2].ready) {
             return sendJson(req, res, 409, { error: 'Ambos os jogadores precisam marcar PRONTO antes de iniciar.' });
+          }
+          // Resolve seleções aleatórias (random) de mapa e heróis
+          if (data.resolvedMapId && VALID_MAPS.has(data.resolvedMapId)) {
+            room.mapId = data.resolvedMapId;
+          } else if (room.mapId === 'random' || !VALID_MAPS.has(room.mapId)) {
+            room.mapId = pickRandomFromSet(VALID_MAPS);
+          }
+          if (data.resolvedHeroes && typeof data.resolvedHeroes === 'object') {
+            if (VALID_HEROES.has(data.resolvedHeroes[1])) room.players[1].heroId = data.resolvedHeroes[1];
+            if (VALID_HEROES.has(data.resolvedHeroes[2])) room.players[2].heroId = data.resolvedHeroes[2];
+          }
+          if (room.players[1].heroId === 'random' || !VALID_HEROES.has(room.players[1].heroId)) {
+            room.players[1].heroId = pickRandomFromSet(VALID_HEROES, room.players[2].heroId !== 'random' ? room.players[2].heroId : null);
+          }
+          if (room.players[2].heroId === 'random' || !VALID_HEROES.has(room.players[2].heroId)) {
+            room.players[2].heroId = pickRandomFromSet(VALID_HEROES, room.players[1].heroId);
           }
           room.phase = 'PLAYING';
           room.revision = 1;
