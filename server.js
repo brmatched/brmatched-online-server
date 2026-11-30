@@ -469,8 +469,8 @@ function createOnlineServer() {
         });
       }
 
-      // Rotas de uma sala específica: /api/rooms/:code/(events|state|lobby|sync|chat|rematch|leave)
-      const m = u.pathname.match(/^\/api\/rooms\/([A-Z0-9]{6})(?:\/(events|lobby|sync|chat|rematch|leave))?$/i);
+      // Rotas de uma sala específica: /api/rooms/:code/(events|state|lobby|sync|peek|chat|rematch|leave)
+      const m = u.pathname.match(/^\/api\/rooms\/([A-Z0-9]{6})(?:\/(events|lobby|sync|peek|chat|rematch|leave))?$/i);
       if (!m) return sendJson(req, res, 404, { error: 'Rota não encontrada.' });
       const [, rawCode, action] = m;
 
@@ -600,6 +600,23 @@ function createOnlineServer() {
         if (room.gameState.isGameOver) room.phase = 'FINISHED';
         broadcastRoom(room, 'state');
         return sendJson(req, res, 200, { ok: true, revision: room.revision, room: publicRoomView(room, seat) });
+      }
+
+      // Revelação legítima da mão adversária por efeito de carta (ex.: Sinbad, Sherlock, Snicker-Snack)
+      if (action === 'peek' && req.method === 'POST') {
+        if (checkRate(req, res, 'peek', 30)) return;
+        const { room, seat, player } = getAuthRoom(req, rawCode);
+        const data = await readBody(req, 2048);
+        if (room.phase !== 'PLAYING' || !room.gameState) {
+          return sendJson(req, res, 409, { error: 'A sala não está em partida ativa.' });
+        }
+        const oppKey = seat === 1 ? 'fighter2' : 'fighter1';
+        const oppHand = deepClone(room.gameState[oppKey]?.hand || []);
+        const reason = sanitizeName(data.reason || 'efeito de carta', 'efeito de carta');
+        room.chat.push({ id: room.chat.length + 1, seat: 0, author: 'Sistema', text: `👁️ ${player.name} observou a mão adversária (${reason}).`, at: Date.now() });
+        if (room.chat.length > 60) room.chat.splice(0, room.chat.length - 60);
+        broadcastRoom(room, 'chat');
+        return sendJson(req, res, 200, { ok: true, hand: oppHand });
       }
 
       // Chat rápido da sala
