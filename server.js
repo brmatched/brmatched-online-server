@@ -517,7 +517,7 @@ function createOnlineServer() {
       if (action === 'lobby' && req.method === 'POST') {
         if (checkRate(req, res, 'lobby', 120)) return;
         const { room, seat, player } = getAuthRoom(req, rawCode);
-        const data = await readBody(req, 64 * 1024);
+        const data = await readBody(req, 512 * 1024);
         if (room.phase !== 'LOBBY' && data.type !== 'start') {
           return sendJson(req, res, 409, { error: 'A partida já está em andamento.' });
         }
