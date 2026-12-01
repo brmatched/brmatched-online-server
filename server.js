@@ -44,6 +44,8 @@ const VALID_HEROES = new Set([
   'medusa', 'arthur', 'alice', 'sinbad', 'bigfoot', 'robinhood',
   'sherlock', 'dracula', 'invisible', 'jekyll', 'beowulf', 'littlered'
 ]);
+const VALID_TURN_TIMERS = new Set([0, 60, 90]);
+const MAX_SPECTATORS = 6;
 function pickRandomFromSet(set, exclude = null) {
   const arr = [...set].filter((x) => x !== exclude);
   const pool = arr.length ? arr : [...set];
@@ -155,13 +157,19 @@ function maskFighterPrivate(fighter, allowRevealHand = false) {
 function buildStateForSeat(room, seat) {
   if (!room.gameState) return null;
   const st = deepClone(room.gameState);
-  const revealForSeat = st.revealHandToSeat === seat;
-  if (seat === 1) {
-    st.fighter2 = maskFighterPrivate(st.fighter2, revealForSeat);
+  if (seat === 0) {
+    // Modo Espectador: ambas as mãos e baralhos permanecem privados
+    st.fighter1 = maskFighterPrivate(st.fighter1, false);
+    st.fighter2 = maskFighterPrivate(st.fighter2, false);
   } else {
-    st.fighter1 = maskFighterPrivate(st.fighter1, revealForSeat);
+    const revealForSeat = st.revealHandToSeat === seat;
+    if (seat === 1) {
+      st.fighter2 = maskFighterPrivate(st.fighter2, revealForSeat);
+    } else {
+      st.fighter1 = maskFighterPrivate(st.fighter1, revealForSeat);
+    }
   }
-  // Carta de ataque comprometida oculta para o defensor enquanto escolhe defesa
+  // Carta de ataque comprometida oculta para o defensor (e espectadores) enquanto escolhe defesa
   if (st.interactionState === 'DEFEND_SELECT_CARD') {
     const attackerSeat = st.activePlayer === 1 ? 1 : 2;
     if (seat !== attackerSeat) {
@@ -253,6 +261,7 @@ function mergeGameState(room, senderSeat, incomingState, opponentOps = []) {
 }
 
 function publicRoomView(room, seat) {
+  const specs = room.spectators ? [...room.spectators.values()] : [];
   return {
     code: room.code,
     phase: room.phase, // 'LOBBY' | 'PLAYING' | 'FINISHED'
@@ -262,6 +271,12 @@ function publicRoomView(room, seat) {
     createdAt: room.createdAt,
     updatedAt: room.updatedAt,
     yourSeat: seat,
+    isSpectator: seat === 0,
+    score: { 1: Number(room.score?.[1] || 0), 2: Number(room.score?.[2] || 0) },
+    turnTimerSec: Number(room.turnTimerSec || 0),
+    turnStartedAt: room.turnStartedAt || null,
+    spectatorsCount: specs.length,
+    spectators: specs.map(s => ({ name: s.name, connected: s.clients.size > 0 })),
     players: [1, 2].map(s => {
       const p = room.players[s];
       return p ? {
@@ -293,6 +308,14 @@ function broadcastRoom(room, event = 'room') {
       sendSse(res, event, payload);
     }
   }
+  if (room.spectators && room.spectators.size > 0) {
+    const specPayload = publicRoomView(room, 0);
+    for (const spec of room.spectators.values()) {
+      for (const res of spec.clients) {
+        sendSse(res, event, specPayload);
+      }
+    }
+  }
 }
 
 function getAuthRoom(req, code, queryToken = null) {
@@ -314,12 +337,16 @@ function getAuthRoom(req, code, queryToken = null) {
     throw err;
   }
   const seat = room.players[1]?.token === token ? 1 : (room.players[2]?.token === token ? 2 : 0);
-  if (!seat) {
-    const err = new Error('Token inválido para esta sala.');
-    err.status = 403;
-    throw err;
+  if (seat) {
+    return { room, seat, isSpectator: false, player: room.players[seat] };
   }
-  return { room, seat, player: room.players[seat] };
+  const spectator = room.spectators?.get(token) || null;
+  if (spectator) {
+    return { room, seat: 0, isSpectator: true, player: spectator };
+  }
+  const err = new Error('Token inválido para esta sala.');
+  err.status = 403;
+  throw err;
 }
 
 function serveStatic(req, res, u) {
@@ -366,7 +393,9 @@ function serveStatic(req, res, u) {
 function cleanupExpiredRooms() {
   const now = Date.now();
   for (const [code, room] of rooms) {
-    const activeConns = (room.players[1]?.clients.size || 0) + (room.players[2]?.clients.size || 0);
+    let specConns = 0;
+    if (room.spectators) for (const s of room.spectators.values()) specConns += s.clients.size;
+    const activeConns = (room.players[1]?.clients.size || 0) + (room.players[2]?.clients.size || 0) + specConns;
     if (activeConns === 0 && now - room.updatedAt > ROOM_TTL_MS) {
       rooms.delete(code);
     }
@@ -415,12 +444,18 @@ function createOnlineServer() {
         while (rooms.has(code)) code = randomCode();
         const token = randomToken();
         const name = sanitizeName(data.playerName, 'Jogador 1');
+        const turnTimerSec = VALID_TURN_TIMERS.has(Number(data.turnTimerSec)) ? Number(data.turnTimerSec) : 0;
         const room = {
           code,
           phase: 'LOBBY',
           mapId: VALID_MAPS.has(data.mapId) ? data.mapId : 'soho',
           revision: 0,
           matchSeed: crypto.randomInt(1, 2147483640),
+          score: { 1: 0, 2: 0 },
+          scoredMatchSeed: null,
+          turnTimerSec,
+          turnStartedAt: null,
+          spectators: new Map(),
           createdAt: Date.now(),
           updatedAt: Date.now(),
           players: {
@@ -439,14 +474,34 @@ function createOnlineServer() {
         });
       }
 
-      // Entrar numa sala pelo código
+      // Entrar numa sala pelo código (como Jogador 2 ou como Espectador)
       if (req.method === 'POST' && u.pathname === '/api/rooms/join') {
         if (checkRate(req, res, 'join', 40)) return;
         const data = await readBody(req, 4096);
         const code = String(data.roomCode || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
         const room = rooms.get(code);
         if (!room) return sendJson(req, res, 404, { error: 'Sala não encontrada. Confira o código de 6 letras/números.' });
-        if (room.players[2]) return sendJson(req, res, 409, { error: 'Esta sala já está cheia (2/2 jogadores).' });
+
+        const wantsSpectate = !!data.spectate || data.role === 'spectator';
+        if (wantsSpectate) {
+          if (room.spectators.size >= MAX_SPECTATORS) {
+            return sendJson(req, res, 409, { error: `Limite de espectadores atingido (${MAX_SPECTATORS}).` });
+          }
+          const token = randomToken();
+          const name = sanitizeName(data.playerName, `Espectador ${room.spectators.size + 1}`);
+          room.spectators.set(token, { token, name, clients: new Set(), joinedAt: Date.now() });
+          room.chat.push({ id: room.chat.length + 1, seat: 0, author: 'Sistema', text: `👁️ ${name} entrou para assistir ao duelo!`, at: Date.now() });
+          broadcastRoom(room, 'room');
+          return sendJson(req, res, 200, {
+            roomCode: code,
+            seat: 0,
+            role: 'spectator',
+            token,
+            room: publicRoomView(room, 0),
+          });
+        }
+
+        if (room.players[2]) return sendJson(req, res, 409, { error: 'Esta sala já está cheia (2/2 jogadores). Você pode entrar como Espectador!' });
         const token = randomToken();
         const name = sanitizeName(data.playerName, 'Jogador 2');
         const defaultHero = room.players[1].heroId === 'dracula' ? 'sherlock' : 'dracula';
@@ -513,10 +568,11 @@ function createOnlineServer() {
         return sendJson(req, res, 200, { room: publicRoomView(room, seat) });
       }
 
-      // Ações de Lobby (escolher herói, mapa, pronto, iniciar partida)
+      // Ações de Lobby (escolher herói, mapa, timer, pronto, iniciar partida)
       if (action === 'lobby' && req.method === 'POST') {
         if (checkRate(req, res, 'lobby', 120)) return;
-        const { room, seat, player } = getAuthRoom(req, rawCode);
+        const { room, seat, isSpectator, player } = getAuthRoom(req, rawCode);
+        if (isSpectator) return sendJson(req, res, 403, { error: 'Espectadores não podem alterar configurações do lobby.' });
         const data = await readBody(req, 512 * 1024);
         if (room.phase !== 'LOBBY' && data.type !== 'start') {
           return sendJson(req, res, 409, { error: 'A partida já está em andamento.' });
@@ -531,6 +587,10 @@ function createOnlineServer() {
         if (data.mapId && (VALID_MAPS.has(data.mapId) || data.mapId === 'random')) {
           if (seat !== 1) return sendJson(req, res, 403, { error: 'Apenas o criador da sala pode trocar o mapa.' });
           room.mapId = data.mapId;
+        }
+        if (data.turnTimerSec !== undefined && VALID_TURN_TIMERS.has(Number(data.turnTimerSec))) {
+          if (seat !== 1) return sendJson(req, res, 403, { error: 'Apenas o criador da sala pode configurar o relógio de turno.' });
+          room.turnTimerSec = Number(data.turnTimerSec);
         }
         if (typeof data.ready === 'boolean') {
           player.ready = data.ready;
@@ -560,6 +620,7 @@ function createOnlineServer() {
           room.phase = 'PLAYING';
           room.revision = 1;
           room.matchSeed = crypto.randomInt(1, 2147483640);
+          room.turnStartedAt = Date.now();
           room.players[1].rematchVote = false;
           room.players[2].rematchVote = false;
           if (data.initialState && typeof data.initialState === 'object') {
@@ -567,7 +628,8 @@ function createOnlineServer() {
           } else {
             room.gameState = null;
           }
-          room.chat.push({ id: room.chat.length + 1, seat: 0, author: 'Sistema', text: '⚔️ Partida iniciada! Boa sorte aos duelistas!', at: Date.now() });
+          const timerTxt = room.turnTimerSec > 0 ? ` (⏱️ ${room.turnTimerSec}s por turno)` : '';
+          room.chat.push({ id: room.chat.length + 1, seat: 0, author: 'Sistema', text: `⚔️ Partida iniciada${timerTxt}! Boa sorte aos duelistas!`, at: Date.now() });
           broadcastRoom(room, 'start');
           return sendJson(req, res, 200, { ok: true, room: publicRoomView(room, seat) });
         }
@@ -578,7 +640,8 @@ function createOnlineServer() {
       // Sincronização do estado da partida com máscara de privacidade
       if (action === 'sync' && req.method === 'POST') {
         if (checkRate(req, res, 'sync', 360)) return;
-        const { room, seat } = getAuthRoom(req, rawCode);
+        const { room, seat, isSpectator } = getAuthRoom(req, rawCode);
+        if (isSpectator) return sendJson(req, res, 403, { error: 'Espectadores não podem sincronizar estado da partida.' });
         const data = await readBody(req, 512 * 1024);
         if (room.phase !== 'PLAYING' && room.phase !== 'FINISHED') {
           return sendJson(req, res, 409, { error: 'A sala não está em partida ativa.' });
@@ -593,11 +656,37 @@ function createOnlineServer() {
             room: publicRoomView(room, seat),
           });
         }
+        const prevActive = room.gameState?.activePlayer;
+        const prevInter = room.gameState?.interactionState;
         room.gameState = mergeGameState(room, seat, data.state, data.opponentOps || []);
         room.gameState.lastActorSeat = seat;
         room.gameState.lastEvent = data.eventLabel || '';
         room.revision += 1;
-        if (room.gameState.isGameOver) room.phase = 'FINISHED';
+        if (room.gameState.activePlayer !== prevActive || room.gameState.interactionState === 'DEFEND_SELECT_CARD' && prevInter !== 'DEFEND_SELECT_CARD') {
+          room.turnStartedAt = Date.now();
+        }
+        if (room.gameState.isGameOver) {
+          room.phase = 'FINISHED';
+          if (room.scoredMatchSeed !== room.matchSeed) {
+            const hp1 = Number(room.gameState.fighter1?.hp ?? 0);
+            const hp2 = Number(room.gameState.fighter2?.hp ?? 0);
+            let winnerSeat = 0;
+            if (hp1 <= 0 && hp2 > 0) winnerSeat = 2;
+            else if (hp2 <= 0 && hp1 > 0) winnerSeat = 1;
+            room.scoredMatchSeed = room.matchSeed;
+            if (winnerSeat === 1 || winnerSeat === 2) {
+              room.score[winnerSeat] = Number(room.score[winnerSeat] || 0) + 1;
+              const winName = room.players[winnerSeat]?.name || `Jogador ${winnerSeat}`;
+              room.chat.push({
+                id: room.chat.length + 1,
+                seat: 0,
+                author: 'Sistema',
+                text: `🏆 Vitória de ${winName}! Placar da sala: ${room.score[1]} × ${room.score[2]}.`,
+                at: Date.now(),
+              });
+            }
+          }
+        }
         broadcastRoom(room, 'state');
         return sendJson(req, res, 200, { ok: true, revision: room.revision, room: publicRoomView(room, seat) });
       }
@@ -605,7 +694,8 @@ function createOnlineServer() {
       // Revelação legítima da mão adversária por efeito de carta (ex.: Sinbad, Sherlock, Snicker-Snack)
       if (action === 'peek' && req.method === 'POST') {
         if (checkRate(req, res, 'peek', 30)) return;
-        const { room, seat, player } = getAuthRoom(req, rawCode);
+        const { room, seat, isSpectator, player } = getAuthRoom(req, rawCode);
+        if (isSpectator) return sendJson(req, res, 403, { error: 'Espectadores não podem revelar mãos.' });
         const data = await readBody(req, 2048);
         if (room.phase !== 'PLAYING' || !room.gameState) {
           return sendJson(req, res, 409, { error: 'A sala não está em partida ativa.' });
@@ -619,14 +709,15 @@ function createOnlineServer() {
         return sendJson(req, res, 200, { ok: true, hand: oppHand });
       }
 
-      // Chat rápido da sala
+      // Chat rápido da sala (jogadores e espectadores)
       if (action === 'chat' && req.method === 'POST') {
         if (checkRate(req, res, 'chat', 60)) return;
-        const { room, seat, player } = getAuthRoom(req, rawCode);
+        const { room, seat, isSpectator, player } = getAuthRoom(req, rawCode);
         const data = await readBody(req, 2048);
         const text = String(data.text || '').replace(/[\r\n\t<>]/g, '').trim().slice(0, 160);
         if (!text) return sendJson(req, res, 400, { error: 'Mensagem vazia.' });
-        room.chat.push({ id: room.chat.length + 1, seat, author: player.name, text, at: Date.now() });
+        const author = isSpectator ? `👁️ ${player.name}` : player.name;
+        room.chat.push({ id: room.chat.length + 1, seat: isSpectator ? 3 : seat, author, text, at: Date.now() });
         if (room.chat.length > 60) room.chat.splice(0, room.chat.length - 60);
         broadcastRoom(room, 'chat');
         return sendJson(req, res, 200, { ok: true });
@@ -634,18 +725,20 @@ function createOnlineServer() {
 
       // Revanche (volta para o lobby ou reinicia quando ambos votam)
       if (action === 'rematch' && req.method === 'POST') {
-        const { room, seat, player } = getAuthRoom(req, rawCode);
+        const { room, seat, isSpectator, player } = getAuthRoom(req, rawCode);
+        if (isSpectator) return sendJson(req, res, 403, { error: 'Espectadores não podem votar revanche.' });
         player.rematchVote = true;
         room.chat.push({ id: room.chat.length + 1, seat: 0, author: 'Sistema', text: `${player.name} pediu revanche!`, at: Date.now() });
         if (room.players[1]?.rematchVote && room.players[2]?.rematchVote) {
           room.phase = 'LOBBY';
           room.gameState = null;
+          room.turnStartedAt = null;
           room.revision += 1;
           room.players[1].ready = false;
           room.players[2].ready = false;
           room.players[1].rematchVote = false;
           room.players[2].rematchVote = false;
-          room.chat.push({ id: room.chat.length + 1, seat: 0, author: 'Sistema', text: '🔄 Revanche aceita! Escolham os heróis no lobby.', at: Date.now() });
+          room.chat.push({ id: room.chat.length + 1, seat: 0, author: 'Sistema', text: `🔄 Revanche aceita! Placar atual: ${room.score[1]} × ${room.score[2]}. Escolham os heróis no lobby.`, at: Date.now() });
         }
         broadcastRoom(room, 'room');
         return sendJson(req, res, 200, { ok: true, room: publicRoomView(room, seat) });
@@ -653,11 +746,18 @@ function createOnlineServer() {
 
       // Sair da sala
       if (action === 'leave' && req.method === 'POST') {
-        const { room, seat, player } = getAuthRoom(req, rawCode);
+        const { room, seat, isSpectator, player } = getAuthRoom(req, rawCode);
+        if (isSpectator) {
+          for (const c of player.clients) c.end();
+          room.spectators.delete(player.token);
+          room.chat.push({ id: room.chat.length + 1, seat: 0, author: 'Sistema', text: `👁️ ${player.name} deixou de assistir.`, at: Date.now() });
+          broadcastRoom(room, 'peer');
+          return sendJson(req, res, 200, { ok: true });
+        }
         room.chat.push({ id: room.chat.length + 1, seat: 0, author: 'Sistema', text: `${player.name} saiu da sala.`, at: Date.now() });
         if (seat === 1) {
           // Encerra a sala se o anfitrião sair
-          for (const p of [room.players[1], room.players[2]]) {
+          for (const p of [room.players[1], room.players[2], ...room.spectators.values()]) {
             if (!p) continue;
             for (const c of p.clients) { sendSse(c, 'closed', { reason: 'O criador encerrou a sala.' }); c.end(); }
           }
@@ -667,6 +767,7 @@ function createOnlineServer() {
           room.players[2] = null;
           room.phase = 'LOBBY';
           room.gameState = null;
+          room.turnStartedAt = null;
           if (room.players[1]) room.players[1].ready = false;
           broadcastRoom(room, 'room');
         }
