@@ -172,11 +172,24 @@ function buildStateForSeat(room, seat) {
   // Carta de ataque comprometida oculta para o defensor (e espectadores) enquanto escolhe defesa
   if (st.interactionState === 'DEFEND_SELECT_CARD') {
     const attackerSeat = st.activePlayer === 1 ? 1 : 2;
+    const attackerKey = attackerSeat === 1 ? 'fighter1' : 'fighter2';
     if (seat !== attackerSeat) {
+      const atkDiscard = Array.isArray(st[attackerKey]?.discard) ? st[attackerKey].discard : null;
+      const hideFromDiscard = (cardObj) => {
+        if (!atkDiscard || !cardObj?.name) return;
+        for (let i = atkDiscard.length - 1; i >= 0; i--) {
+          if (atkDiscard[i] && atkDiscard[i].name === cardObj.name) {
+            atkDiscard.splice(i, 1);
+            break;
+          }
+        }
+      };
       if (st.pendingAttackCard) {
+        hideFromDiscard(st.pendingAttackCard);
         st.pendingAttackCard = { hidden: true, name: 'Carta Oculta', type: 'HIDDEN', val: 0, boost: 0 };
       }
       if (st.pendingArthurBoostCard) {
+        hideFromDiscard(st.pendingArthurBoostCard);
         st.pendingArthurBoostCard = { hidden: true, name: 'Reforço Oculto', type: 'HIDDEN', val: 0, boost: 0 };
       }
     }
@@ -244,9 +257,12 @@ function mergeGameState(room, senderSeat, incomingState, opponentOps = []) {
     next[oppKey].deck = realOppDeck;
   }
 
-  // Preserva carta oculta do atacante quando o defensor envia sua escolha de defesa
+  // Preserva carta oculta do atacante (e seu descarte real) quando o defensor envia sua escolha de defesa
   if (prev && prev.pendingAttackCard && next.pendingAttackCard?.hidden) {
     next.pendingAttackCard = deepClone(prev.pendingAttackCard);
+    if (prev[oppKey] && next[oppKey] && Array.isArray(prev[oppKey].discard)) {
+      next[oppKey].discard = deepClone(prev[oppKey].discard);
+    }
   }
   if (prev && prev.pendingArthurBoostCard && next.pendingArthurBoostCard?.hidden) {
     next.pendingArthurBoostCard = deepClone(prev.pendingArthurBoostCard);
