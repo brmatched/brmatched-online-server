@@ -57,11 +57,8 @@ const rooms = new Map();
 const rateMap = new Map();
 
 function randomCode() {
-  // Sem caracteres ambíguos (0/O/1/I/L)
-  const alphabet = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
-  let code = '';
-  for (let i = 0; i < 6; i++) code += alphabet[crypto.randomInt(alphabet.length)];
-  return code;
+  // Código numérico de 6 dígitos (100000–999999): fácil de ditar e digitar
+  return String(crypto.randomInt(100000, 1000000));
 }
 
 function randomToken() {
@@ -496,7 +493,7 @@ function createOnlineServer() {
         const data = await readBody(req, 4096);
         const code = String(data.roomCode || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
         const room = rooms.get(code);
-        if (!room) return sendJson(req, res, 404, { error: 'Sala não encontrada. Confira o código de 6 letras/números.' });
+        if (!room) return sendJson(req, res, 404, { error: 'Sala não encontrada. Confira o código de 6 números.' });
 
         const wantsSpectate = !!data.spectate || data.role === 'spectator';
         if (wantsSpectate) {
