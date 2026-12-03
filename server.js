@@ -207,8 +207,10 @@ function mergeGameState(room, senderSeat, incomingState, opponentOps = []) {
   if (prev && prev[oppKey] && next[oppKey]) {
     const incomingOppHand = Array.isArray(next[oppKey].hand) ? next[oppKey].hand : [];
     const incomingOppDeck = Array.isArray(next[oppKey].deck) ? next[oppKey].deck : [];
-    const oppHandMasked = incomingOppHand.some(c => c && c.hidden);
-    const oppDeckMasked = incomingOppDeck.some(c => c && c.hidden);
+    const hasOppHandOp = Array.isArray(opponentOps) && opponentOps.some(op => op && (op.type === 'discardIndex' || op.type === 'discardRandom' || op.type === 'draw'));
+    const hasOppDeckOp = Array.isArray(opponentOps) && opponentOps.some(op => op && (op.type === 'draw' || op.type === 'discardTopDeck'));
+    const oppHandMasked = incomingOppHand.some(c => c && c.hidden) || (hasOppHandOp && Array.isArray(prev[oppKey].hand) && prev[oppKey].hand.length > 0);
+    const oppDeckMasked = incomingOppDeck.some(c => c && c.hidden) || (hasOppDeckOp && Array.isArray(prev[oppKey].deck) && prev[oppKey].deck.length > 0);
 
     // Restaura a mão real do adversário caso o remetente só tivesse a versão mascarada
     let realOppHand = oppHandMasked ? deepClone(prev[oppKey].hand || []) : incomingOppHand;
