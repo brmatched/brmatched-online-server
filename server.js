@@ -235,6 +235,13 @@ function mergeGameState(room, senderSeat, incomingState, opponentOps = []) {
           next[oppKey].discard = Array.isArray(next[oppKey].discard) ? next[oppKey].discard : [];
           next[oppKey].discard.push(removed);
           next.lastServerRandomDiscard = removed;
+        } else if (op.type === 'discardTopDeck' && realOppDeck.length) {
+          const removed = realOppDeck.pop();
+          next[oppKey].discard = Array.isArray(next[oppKey].discard) ? next[oppKey].discard : [];
+          const alreadyPushed = op.cardName && next[oppKey].discard.length > 0 && next[oppKey].discard[next[oppKey].discard.length - 1]?.name === op.cardName;
+          if (!alreadyPushed && removed) {
+            next[oppKey].discard.push(removed);
+          }
         }
       }
     }
