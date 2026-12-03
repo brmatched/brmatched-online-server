@@ -228,7 +228,7 @@ function mergeGameState(room, senderSeat, incomingState, opponentOps = []) {
         } else if (op.type === 'discardIndex' && Number.isInteger(op.index) && realOppHand[op.index]) {
           const removed = realOppHand.splice(op.index, 1)[0];
           next[oppKey].discard = Array.isArray(next[oppKey].discard) ? next[oppKey].discard : [];
-          if (!next[oppKey].discard.some(c => c && c.name === removed.name && c === removed)) {
+          if (!op.alreadyInDiscard && removed) {
             next[oppKey].discard.push(removed);
           }
         } else if (op.type === 'discardRandom' && realOppHand.length) {
@@ -280,6 +280,24 @@ function mergeGameState(room, senderSeat, incomingState, opponentOps = []) {
   }
 
   return next;
+}
+
+function getControllingSeat(gs) {
+  if (!gs || typeof gs !== 'object') return 0;
+  const st = gs.interactionState || 'IDLE';
+  if (st === 'ONLINE_RESOLVE_COMBAT' || st === 'ONLINE_TURN_START') return gs.activePlayer || 1;
+  if (gs.pendingOnlineEffect?.controllerPlayer) return gs.pendingOnlineEffect.controllerPlayer;
+  if (st === 'POST_COMBAT_MOVE' && Array.isArray(gs.postCombatQueue) && gs.postCombatQueue.length > 0) {
+    return gs.postCombatQueue[0].controllerPlayer || gs.postCombatQueue[0].unit?.player || gs.activePlayer || 1;
+  }
+  if (st === 'WINGED_FRENZY_REVIVE' && gs.pendingWingedFrenzyRevive?.player) return gs.pendingWingedFrenzyRevive.player;
+  if (st === 'SETUP_SIDEKICKS' || st === 'SETUP_ALICE_SIZE' || st === 'SETUP_FOG') return gs.currentSetupTask?.player || 1;
+  if (st === 'DEFEND_SELECT_CARD' && gs.tempTarget?.player) return gs.tempTarget.player;
+  if (st === 'LOOKING_GLASS_TELEPORT' && gs.pendingTeleportController) return gs.pendingTeleportController;
+  if (st === 'ONLINE_LOOKING_GLASS' && gs.pendingLookingGlassPlayer) return gs.pendingLookingGlassPlayer;
+  if (st === 'CHOOSE_COMBAT_MOVER' && gs.pendingCombatMoveChoice?.controllerPlayer) return gs.pendingCombatMoveChoice.controllerPlayer;
+  if (st === 'BIGFOOT_ZONE_SELECT' && gs.pendingBigfootZoneSelection?.ownerPlayer) return gs.pendingBigfootZoneSelection.ownerPlayer;
+  return gs.activePlayer || 1;
 }
 
 function publicRoomView(room, seat) {
@@ -679,12 +697,13 @@ function createOnlineServer() {
           });
         }
         const prevActive = room.gameState?.activePlayer;
-        const prevInter = room.gameState?.interactionState;
+        const prevControl = getControllingSeat(room.gameState);
         room.gameState = mergeGameState(room, seat, data.state, data.opponentOps || []);
         room.gameState.lastActorSeat = seat;
         room.gameState.lastEvent = data.eventLabel || '';
         room.revision += 1;
-        if (room.gameState.activePlayer !== prevActive || room.gameState.interactionState === 'DEFEND_SELECT_CARD' && prevInter !== 'DEFEND_SELECT_CARD') {
+        const nextControl = getControllingSeat(room.gameState);
+        if (room.gameState.activePlayer !== prevActive || nextControl !== prevControl) {
           room.turnStartedAt = Date.now();
         }
         if (room.gameState.isGameOver) {
