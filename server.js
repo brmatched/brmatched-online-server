@@ -276,9 +276,12 @@ function mergeGameState(room, senderSeat, incomingState, opponentOps = []) {
     next.pendingArthurBoostCard = deepClone(prev.pendingArthurBoostCard);
   }
 
-  // Valida que a mão do remetente não venha mascarada por engano
+  // Valida que mão e baralho do remetente não venham mascarados por engano
   if (prev && prev[myKey] && Array.isArray(next[myKey]?.hand) && next[myKey].hand.some(c => c && c.hidden)) {
     next[myKey].hand = deepClone(prev[myKey].hand || []);
+  }
+  if (prev && prev[myKey] && Array.isArray(next[myKey]?.deck) && next[myKey].deck.some(c => c && c.hidden)) {
+    next[myKey].deck = deepClone(prev[myKey].deck || []);
   }
 
   return next;
@@ -312,6 +315,7 @@ function publicRoomView(room, seat) {
     matchSeed: room.matchSeed,
     createdAt: room.createdAt,
     updatedAt: room.updatedAt,
+    serverNow: Date.now(),
     yourSeat: seat,
     isSpectator: seat === 0,
     score: { 1: Number(room.score?.[1] || 0), 2: Number(room.score?.[2] || 0) },
