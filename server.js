@@ -296,7 +296,7 @@ function getControllingSeat(gs) {
     return gs.postCombatQueue[0].controllerPlayer || gs.postCombatQueue[0].unit?.player || gs.activePlayer || 1;
   }
   if (st === 'WINGED_FRENZY_REVIVE' && gs.pendingWingedFrenzyRevive?.player) return gs.pendingWingedFrenzyRevive.player;
-  if (st === 'SETUP_SIDEKICKS' || st === 'SETUP_ALICE_SIZE' || st === 'SETUP_FOG') return gs.currentSetupTask?.player || 1;
+  if (st === 'SETUP_SIDEKICKS' || st === 'SETUP_ALICE_SIZE' || st === 'SETUP_FOG' || st === 'SETUP_MULLIGAN') return gs.currentSetupTask?.player || 1;
   if (st === 'DEFEND_SELECT_CARD' && gs.tempTarget?.player) return gs.tempTarget.player;
   if (st === 'LOOKING_GLASS_TELEPORT' && gs.pendingTeleportController) return gs.pendingTeleportController;
   if (st === 'ONLINE_LOOKING_GLASS' && gs.pendingLookingGlassPlayer) return gs.pendingLookingGlassPlayer;
