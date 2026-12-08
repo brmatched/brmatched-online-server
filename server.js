@@ -1,9 +1,11 @@
 'use strict';
 /* ==========================================================================
-   BRMATCHED — Servidor de Salas Multiplayer Online (v4.0)
+   BRMATCHED — Servidor de Salas Multiplayer Online (v5.0 Retrocompatível)
    Node.js >= 18 • Zero dependências externas • Pronto para Local/LAN e Render/Railway
    Protocolo: REST + Server-Sent Events (SSE) em tempo real com privacidade de mão.
-   Suporta todos os 12 heróis e 7 arenas do Beta 4.0 (incl. Beowulf, Chapeuzinho e Heorot).
+   Retrocompatibilidade:
+     - protocolVersion 4 (Beta 4.0): 12 heróis, 7 arenas (nunca sorteia Beta 5.0)
+     - protocolVersion 5 (Beta 5.0): 16 heróis, 8 arenas (+Aquiles, Bloody Mary, Sun Wukong, Yennenga e Jardins Suspensos)
    ========================================================================== */
 
 const http = require('node:http');
@@ -37,13 +39,30 @@ const MIME = {
   '.ico': 'image/x-icon',
 };
 
-const VALID_MAPS = new Set([
+const VALID_MAPS_BETA4 = new Set([
   'marmoreal', 'sarpedon', 'floresta_sherwood', 'yukon', 'soho', 'mansao_baskerville', 'heorot'
 ]);
-const VALID_HEROES = new Set([
+const VALID_MAPS_BETA5 = new Set([
+  ...VALID_MAPS_BETA4, 'jardins_suspensos'
+]);
+const VALID_MAPS = VALID_MAPS_BETA5;
+
+const VALID_HEROES_BETA4 = new Set([
   'medusa', 'arthur', 'alice', 'sinbad', 'bigfoot', 'robinhood',
   'sherlock', 'dracula', 'invisible', 'jekyll', 'beowulf', 'littlered'
 ]);
+const VALID_HEROES_BETA5 = new Set([
+  ...VALID_HEROES_BETA4,
+  'aquiles', 'maria_sangrenta', 'sun_wukong', 'yennenga'
+]);
+const VALID_HEROES = VALID_HEROES_BETA5;
+
+function getHeroSetForRoom(room) {
+  return Number(room?.protocolVersion || 4) >= 5 ? VALID_HEROES_BETA5 : VALID_HEROES_BETA4;
+}
+function getMapSetForRoom(room) {
+  return Number(room?.protocolVersion || 4) >= 5 ? VALID_MAPS_BETA5 : VALID_MAPS_BETA4;
+}
 const VALID_TURN_TIMERS = new Set([0, 60, 90]);
 const MAX_SPECTATORS = 6;
 function pickRandomFromSet(set, exclude = null) {
@@ -159,7 +178,8 @@ function buildStateForSeat(room, seat) {
     st.fighter1 = maskFighterPrivate(st.fighter1, false);
     st.fighter2 = maskFighterPrivate(st.fighter2, false);
   } else {
-    const revealForSeat = st.revealHandToSeat === seat;
+    const b5RevealState = st.interactionState === 'B5_MARY_STOLEN_MEMORIES_PICK' || st.interactionState === 'B5_WUKONG_FIERY_EYES_PICK';
+    const revealForSeat = st.revealHandToSeat === seat || (b5RevealState && seat === getControllingSeat(st));
     if (seat === 1) {
       st.fighter2 = maskFighterPrivate(st.fighter2, revealForSeat);
     } else {
@@ -181,7 +201,7 @@ function buildStateForSeat(room, seat) {
           }
         }
       };
-      if (st.pendingAttackCard) {
+      if (st.pendingAttackCard && !st.pendingAttackCard.isBonusAttack) {
         hideFromDiscard(st.pendingAttackCard);
         st.pendingAttackCard = { hidden: true, name: 'Carta Oculta', type: 'HIDDEN', val: 0, boost: 0 };
       }
@@ -207,8 +227,8 @@ function mergeGameState(room, senderSeat, incomingState, opponentOps = []) {
   if (prev && prev[oppKey] && next[oppKey]) {
     const incomingOppHand = Array.isArray(next[oppKey].hand) ? next[oppKey].hand : [];
     const incomingOppDeck = Array.isArray(next[oppKey].deck) ? next[oppKey].deck : [];
-    const hasOppHandOp = Array.isArray(opponentOps) && opponentOps.some(op => op && (op.type === 'discardIndex' || op.type === 'discardRandom' || op.type === 'draw'));
-    const hasOppDeckOp = Array.isArray(opponentOps) && opponentOps.some(op => op && (op.type === 'draw' || op.type === 'discardTopDeck'));
+    const hasOppHandOp = Array.isArray(opponentOps) && opponentOps.some(op => op && (op.type === 'discardIndex' || op.type === 'discardRandom' || op.type === 'draw' || op.type === 'putBottomDeck'));
+    const hasOppDeckOp = Array.isArray(opponentOps) && opponentOps.some(op => op && (op.type === 'draw' || op.type === 'discardTopDeck' || op.type === 'putBottomDeck'));
     const oppHandMasked = incomingOppHand.some(c => c && c.hidden) || (hasOppHandOp && Array.isArray(prev[oppKey].hand) && prev[oppKey].hand.length > 0);
     const oppDeckMasked = incomingOppDeck.some(c => c && c.hidden) || (hasOppDeckOp && Array.isArray(prev[oppKey].deck) && prev[oppKey].deck.length > 0);
 
@@ -239,6 +259,10 @@ function mergeGameState(room, senderSeat, incomingState, opponentOps = []) {
           next[oppKey].discard = Array.isArray(next[oppKey].discard) ? next[oppKey].discard : [];
           next[oppKey].discard.push(removed);
           next.lastServerRandomDiscard = removed;
+        } else if (op.type === 'putBottomDeck' && Number.isInteger(op.index) && realOppHand[op.index]) {
+          // Beta 5.0 (Sun Wukong — Fiery Eyes That See): move carta escolhida da mão do oponente para o FUNDO do baralho dele
+          const removed = realOppHand.splice(op.index, 1)[0];
+          if (removed) realOppDeck.unshift(removed);
         } else if (op.type === 'discardTopDeck' && realOppDeck.length) {
           const removed = realOppDeck.pop();
           next[oppKey].discard = Array.isArray(next[oppKey].discard) ? next[oppKey].discard : [];
@@ -290,8 +314,18 @@ function mergeGameState(room, senderSeat, incomingState, opponentOps = []) {
 function getControllingSeat(gs) {
   if (!gs || typeof gs !== 'object') return 0;
   const st = gs.interactionState || 'IDLE';
-  if (st === 'ONLINE_RESOLVE_COMBAT' || st === 'ONLINE_TURN_START') return gs.activePlayer || 1;
+  if (st === 'ONLINE_RESOLVE_COMBAT' || st === 'ONLINE_TURN_START' || st === 'ONLINE_B5_RESUME_COMBAT_AFTER_SPLIT') return gs.activePlayer || 1;
   if (gs.pendingOnlineEffect?.controllerPlayer) return gs.pendingOnlineEffect.controllerPlayer;
+  // Beta 5.0 — estados interativos dedicados
+  if (st === 'B5_YENNENGA_SPLIT_DAMAGE' || st === 'B5_MARY_BROKEN_GLASS' || st === 'B5_WUKONG_OPP_BOOST' || st === 'B5_WUKONG_SLY_MONKEY_PLACE' || st === 'B5_WUKONG_72_TRANS' || st === 'B5_ACHILLES_BATTLE_HARDENED') {
+    if (gs.b5ChoiceOwnerSeat === 1 || gs.b5ChoiceOwnerSeat === 2) return gs.b5ChoiceOwnerSeat;
+  }
+  if (st === 'B5_BONUS_ATTACK_DEFENSE' || st === 'B5_ACHILLES_HELM_SWAP' || st === 'B5_WUKONG_TAUNT_CHOICE' || st === 'B5_MARY_STOLEN_MEMORIES_RESPOND') {
+    return gs.tempTarget?.player || (gs.activePlayer === 1 ? 2 : 1);
+  }
+  if (st === 'B5_WUKONG_SUMMON_CLONE' || st === 'B5_ACHILLES_DOOM_CHOICE' || st === 'B5_YENNENGA_SHIELD_CHOICE' || st === 'B5_MARY_STOLEN_MEMORIES_PICK' || st === 'B5_WUKONG_FIERY_EYES_PICK' || st === 'B5_YENNENGA_SURPRISE_VOLLEY') {
+    return gs.activePlayer || 1;
+  }
   if (st === 'POST_COMBAT_MOVE' && Array.isArray(gs.postCombatQueue) && gs.postCombatQueue.length > 0) {
     return gs.postCombatQueue[0].controllerPlayer || gs.postCombatQueue[0].unit?.player || gs.activePlayer || 1;
   }
@@ -310,6 +344,7 @@ function publicRoomView(room, seat) {
   return {
     code: room.code,
     phase: room.phase, // 'LOBBY' | 'PLAYING' | 'FINISHED'
+    protocolVersion: Number(room.protocolVersion || 4),
     mapId: room.mapId,
     revision: room.revision,
     matchSeed: room.matchSeed,
@@ -401,9 +436,10 @@ function serveStatic(req, res, u) {
       return sendJson(req, res, 200, {
         ok: true,
         service: 'brmatched-online',
-        version: '4.0.0',
+        version: '5.0.0',
         mode: 'api',
         roomsActive: rooms.size,
+        protocolVersions: [4, 5],
         health: '/api/health',
       });
     }
@@ -474,11 +510,16 @@ function createOnlineServer() {
         return sendJson(req, res, 200, {
           ok: true,
           service: 'brmatched-online',
-          version: '4.0.0',
+          version: '5.0.0',
           roomsActive: rooms.size,
           connectedPlayers,
-          heroesCount: VALID_HEROES.size,
-          mapsCount: VALID_MAPS.size,
+          heroesCount: VALID_HEROES_BETA5.size,
+          mapsCount: VALID_MAPS_BETA5.size,
+          protocolVersions: [4, 5],
+          retrocompat: {
+            beta4: { heroes: VALID_HEROES_BETA4.size, maps: VALID_MAPS_BETA4.size },
+            beta5: { heroes: VALID_HEROES_BETA5.size, maps: VALID_MAPS_BETA5.size },
+          },
         });
       }
 
@@ -491,10 +532,14 @@ function createOnlineServer() {
         const token = randomToken();
         const name = sanitizeName(data.playerName, 'Jogador 1');
         const turnTimerSec = VALID_TURN_TIMERS.has(Number(data.turnTimerSec)) ? Number(data.turnTimerSec) : 0;
+        const protocolVersion = Number(data.protocolVersion) >= 5 ? 5 : 4;
+        const allowedMaps = protocolVersion >= 5 ? VALID_MAPS_BETA5 : VALID_MAPS_BETA4;
+        const allowedHeroes = protocolVersion >= 5 ? VALID_HEROES_BETA5 : VALID_HEROES_BETA4;
         const room = {
           code,
           phase: 'LOBBY',
-          mapId: VALID_MAPS.has(data.mapId) ? data.mapId : 'soho',
+          protocolVersion,
+          mapId: allowedMaps.has(data.mapId) ? data.mapId : 'soho',
           revision: 0,
           matchSeed: crypto.randomInt(1, 2147483640),
           score: { 1: 0, 2: 0 },
@@ -505,7 +550,7 @@ function createOnlineServer() {
           createdAt: Date.now(),
           updatedAt: Date.now(),
           players: {
-            1: { seat: 1, name, token, heroId: VALID_HEROES.has(data.heroId) ? data.heroId : 'sherlock', ready: false, rematchVote: false, clients: new Set() },
+            1: { seat: 1, name, token, heroId: allowedHeroes.has(data.heroId) ? data.heroId : 'sherlock', ready: false, rematchVote: false, clients: new Set() },
             2: null,
           },
           chat: [{ id: 1, seat: 0, author: 'Sistema', text: `Sala ${code} criada por ${name}. Compartilhe o código com o adversário!`, at: Date.now() }],
@@ -551,11 +596,12 @@ function createOnlineServer() {
         const token = randomToken();
         const name = sanitizeName(data.playerName, 'Jogador 2');
         const defaultHero = room.players[1].heroId === 'dracula' ? 'sherlock' : 'dracula';
+        const joinHeroSet = getHeroSetForRoom(room);
         room.players[2] = {
           seat: 2,
           name,
           token,
-          heroId: VALID_HEROES.has(data.heroId) ? data.heroId : defaultHero,
+          heroId: joinHeroSet.has(data.heroId) ? data.heroId : defaultHero,
           ready: false,
           rematchVote: false,
           clients: new Set(),
@@ -623,14 +669,16 @@ function createOnlineServer() {
         if (room.phase !== 'LOBBY' && data.type !== 'start') {
           return sendJson(req, res, 409, { error: 'A partida já está em andamento.' });
         }
+        const roomHeroes = getHeroSetForRoom(room);
+        const roomMaps = getMapSetForRoom(room);
         if (typeof data.playerName === 'string' && data.playerName.trim()) {
           player.name = sanitizeName(data.playerName, player.name);
         }
-        if (data.heroId && (VALID_HEROES.has(data.heroId) || data.heroId === 'random')) {
+        if (data.heroId && (roomHeroes.has(data.heroId) || data.heroId === 'random')) {
           player.heroId = data.heroId;
           player.ready = false;
         }
-        if (data.mapId && (VALID_MAPS.has(data.mapId) || data.mapId === 'random')) {
+        if (data.mapId && (roomMaps.has(data.mapId) || data.mapId === 'random')) {
           if (seat !== 1) return sendJson(req, res, 403, { error: 'Apenas o criador da sala pode trocar o mapa.' });
           room.mapId = data.mapId;
         }
@@ -647,21 +695,21 @@ function createOnlineServer() {
           if (!room.players[1].ready || !room.players[2].ready) {
             return sendJson(req, res, 409, { error: 'Ambos os jogadores precisam marcar PRONTO antes de iniciar.' });
           }
-          // Resolve seleções aleatórias (random) de mapa e heróis
-          if (data.resolvedMapId && VALID_MAPS.has(data.resolvedMapId)) {
+          // Resolve seleções aleatórias (random) de mapa e heróis respeitando protocolVersion da sala (4 ou 5)
+          if (data.resolvedMapId && roomMaps.has(data.resolvedMapId)) {
             room.mapId = data.resolvedMapId;
-          } else if (room.mapId === 'random' || !VALID_MAPS.has(room.mapId)) {
-            room.mapId = pickRandomFromSet(VALID_MAPS);
+          } else if (room.mapId === 'random' || !roomMaps.has(room.mapId)) {
+            room.mapId = pickRandomFromSet(roomMaps);
           }
           if (data.resolvedHeroes && typeof data.resolvedHeroes === 'object') {
-            if (VALID_HEROES.has(data.resolvedHeroes[1])) room.players[1].heroId = data.resolvedHeroes[1];
-            if (VALID_HEROES.has(data.resolvedHeroes[2])) room.players[2].heroId = data.resolvedHeroes[2];
+            if (roomHeroes.has(data.resolvedHeroes[1])) room.players[1].heroId = data.resolvedHeroes[1];
+            if (roomHeroes.has(data.resolvedHeroes[2])) room.players[2].heroId = data.resolvedHeroes[2];
           }
-          if (room.players[1].heroId === 'random' || !VALID_HEROES.has(room.players[1].heroId)) {
-            room.players[1].heroId = pickRandomFromSet(VALID_HEROES, room.players[2].heroId !== 'random' ? room.players[2].heroId : null);
+          if (room.players[1].heroId === 'random' || !roomHeroes.has(room.players[1].heroId)) {
+            room.players[1].heroId = pickRandomFromSet(roomHeroes, room.players[2].heroId !== 'random' ? room.players[2].heroId : null);
           }
-          if (room.players[2].heroId === 'random' || !VALID_HEROES.has(room.players[2].heroId)) {
-            room.players[2].heroId = pickRandomFromSet(VALID_HEROES, room.players[1].heroId);
+          if (room.players[2].heroId === 'random' || !roomHeroes.has(room.players[2].heroId)) {
+            room.players[2].heroId = pickRandomFromSet(roomHeroes, room.players[1].heroId);
           }
           room.phase = 'PLAYING';
           room.revision = 1;
@@ -834,7 +882,7 @@ function createOnlineServer() {
 if (require.main === module) {
   const srv = createOnlineServer();
   srv.listen(PORT, HOST, () => {
-    console.log(`🌐 BRMATCHED Online Server v4.0 ativo em http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT}`);
+    console.log(`🌐 BRMATCHED Online Server v5.0 (retrocompatível 4.0/5.0) ativo em http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT}`);
     console.log(`   Health check: http://localhost:${PORT}/api/health`);
   });
 }
