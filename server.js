@@ -344,6 +344,7 @@ function publicRoomView(room, seat) {
   return {
     code: room.code,
     phase: room.phase, // 'LOBBY' | 'PLAYING' | 'FINISHED'
+    isPublic: !!room.isPublic,
     protocolVersion: Number(room.protocolVersion || 4),
     mapId: room.mapId,
     revision: room.revision,
@@ -372,6 +373,48 @@ function publicRoomView(room, seat) {
     chat: room.chat.slice(-40),
     gameState: buildStateForSeat(room, seat),
   };
+}
+
+function listPublicRooms(maxProtocol = 5) {
+  const now = Date.now();
+  const cap = Number(maxProtocol) >= 5 ? 5 : 4;
+  const list = [];
+  for (const room of rooms.values()) {
+    if (!room || !room.isPublic || !room.players?.[1]) continue;
+    if (room.phase === 'FINISHED') continue;
+    const proto = Number(room.protocolVersion || 4);
+    if (proto > cap) continue;
+    // Oculta salas LOBBY abandonadas sem host conectado há mais de 5 minutos
+    if (room.phase === 'LOBBY' && room.players[1].clients.size === 0 && (now - (room.updatedAt || room.createdAt || now)) > 1000 * 60 * 5) {
+      continue;
+    }
+    const specsCount = room.spectators ? room.spectators.size : 0;
+    const canJoin = room.phase === 'LOBBY' && !room.players[2];
+    const canSpectate = specsCount < MAX_SPECTATORS;
+    if (!canJoin && !(room.phase === 'PLAYING' && canSpectate)) continue;
+    list.push({
+      code: room.code,
+      hostName: room.players[1].name,
+      guestName: room.players[2]?.name || null,
+      mapId: room.mapId,
+      protocolVersion: proto,
+      phase: room.phase,
+      playersCount: room.players[2] ? 2 : 1,
+      maxPlayers: 2,
+      spectatorsCount: specsCount,
+      canJoin,
+      canSpectate,
+      turnTimerSec: Number(room.turnTimerSec || 0),
+      hostConnected: room.players[1].clients.size > 0,
+      createdAt: room.createdAt,
+      updatedAt: room.updatedAt,
+    });
+  }
+  list.sort((a, b) => {
+    if (a.canJoin !== b.canJoin) return a.canJoin ? -1 : 1;
+    return (b.createdAt || 0) - (a.createdAt || 0);
+  });
+  return list.slice(0, 40);
 }
 
 function sendSse(res, event, data) {
@@ -504,14 +547,17 @@ function createOnlineServer() {
       // Saúde do servidor
       if (req.method === 'GET' && u.pathname === '/api/health') {
         let connectedPlayers = 0;
+        let publicRoomsOpen = 0;
         for (const r of rooms.values()) {
           connectedPlayers += (r.players[1]?.clients.size ? 1 : 0) + (r.players[2]?.clients.size ? 1 : 0);
+          if (r.isPublic && r.phase === 'LOBBY' && !r.players[2]) publicRoomsOpen++;
         }
         return sendJson(req, res, 200, {
           ok: true,
           service: 'brmatched-online',
-          version: '5.0.0',
+          version: '5.1.0',
           roomsActive: rooms.size,
+          publicRoomsOpen,
           connectedPlayers,
           heroesCount: VALID_HEROES_BETA5.size,
           mapsCount: VALID_MAPS_BETA5.size,
@@ -520,6 +566,18 @@ function createOnlineServer() {
             beta4: { heroes: VALID_HEROES_BETA4.size, maps: VALID_MAPS_BETA4.size },
             beta5: { heroes: VALID_HEROES_BETA5.size, maps: VALID_MAPS_BETA5.size },
           },
+        });
+      }
+
+      // Listar salas públicas abertas (e partidas públicas assistíveis)
+      if (req.method === 'GET' && u.pathname === '/api/rooms/public') {
+        if (checkRate(req, res, 'public_list', 120)) return;
+        const maxProtoParam = u.searchParams.get('protocol');
+        const maxProto = maxProtoParam ? Number(maxProtoParam) : 5;
+        return sendJson(req, res, 200, {
+          ok: true,
+          serverNow: Date.now(),
+          rooms: listPublicRooms(maxProto),
         });
       }
 
@@ -532,12 +590,14 @@ function createOnlineServer() {
         const token = randomToken();
         const name = sanitizeName(data.playerName, 'Jogador 1');
         const turnTimerSec = VALID_TURN_TIMERS.has(Number(data.turnTimerSec)) ? Number(data.turnTimerSec) : 0;
+        const isPublic = !!data.isPublic;
         const protocolVersion = Number(data.protocolVersion) >= 5 ? 5 : 4;
         const allowedMaps = protocolVersion >= 5 ? VALID_MAPS_BETA5 : VALID_MAPS_BETA4;
         const allowedHeroes = protocolVersion >= 5 ? VALID_HEROES_BETA5 : VALID_HEROES_BETA4;
         const room = {
           code,
           phase: 'LOBBY',
+          isPublic,
           protocolVersion,
           mapId: allowedMaps.has(data.mapId) ? data.mapId : 'soho',
           revision: 0,
@@ -553,7 +613,15 @@ function createOnlineServer() {
             1: { seat: 1, name, token, heroId: allowedHeroes.has(data.heroId) ? data.heroId : 'sherlock', ready: false, rematchVote: false, clients: new Set() },
             2: null,
           },
-          chat: [{ id: 1, seat: 0, author: 'Sistema', text: `Sala ${code} criada por ${name}. Compartilhe o código com o adversário!`, at: Date.now() }],
+          chat: [{
+            id: 1,
+            seat: 0,
+            author: 'Sistema',
+            text: isPublic
+              ? `🌐 Sala pública ${code} criada por ${name}! Ela já aparece na lista de Salas Públicas (e você também pode compartilhar o código).`
+              : `🔒 Sala privada ${code} criada por ${name}. Compartilhe o código com o adversário!`,
+            at: Date.now(),
+          }],
           gameState: null,
         };
         rooms.set(code, room);
@@ -685,6 +753,21 @@ function createOnlineServer() {
         if (data.turnTimerSec !== undefined && VALID_TURN_TIMERS.has(Number(data.turnTimerSec))) {
           if (seat !== 1) return sendJson(req, res, 403, { error: 'Apenas o criador da sala pode configurar o relógio de turno.' });
           room.turnTimerSec = Number(data.turnTimerSec);
+        }
+        if (typeof data.isPublic === 'boolean') {
+          if (seat !== 1) return sendJson(req, res, 403, { error: 'Apenas o criador da sala pode alterar a visibilidade da sala.' });
+          if (room.isPublic !== data.isPublic) {
+            room.isPublic = data.isPublic;
+            room.chat.push({
+              id: room.chat.length + 1,
+              seat: 0,
+              author: 'Sistema',
+              text: room.isPublic
+                ? '🌐 A sala agora é PÚBLICA e aparece na lista de Salas Abertas!'
+                : '🔒 A sala agora é PRIVADA (acesso apenas pelo código).',
+              at: Date.now(),
+            });
+          }
         }
         if (typeof data.ready === 'boolean') {
           player.ready = data.ready;
