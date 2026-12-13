@@ -75,6 +75,165 @@ function pickRandomFromSet(set, exclude = null) {
 const rooms = new Map();
 const rateMap = new Map();
 
+// ==================== MURAL PÚBLICO DE BUGS, OPINIÕES & RESPOSTAS DO ADM ====================
+const REPORTS_DATA_DIR = path.join(__dirname, 'data');
+const REPORTS_FILE = path.join(REPORTS_DATA_DIR, 'bug_reports.json');
+const ADMIN_KEY = String(process.env.BRM_ADMIN_KEY || 'brmatched-adm-2026').trim();
+const VALID_REPORT_CATEGORIES = new Set(['bug', 'erro_carta', 'online', 'sugestao']);
+const VALID_REPORT_STATUSES = new Set(['novo', 'em_analise', 'em_correcao', 'corrigido']);
+
+function isValidAdminRequest(req, explicitKey = null) {
+  const provided = String(explicitKey ?? req.headers['x-admin-key'] ?? '').trim();
+  if (!provided || !ADMIN_KEY) return false;
+  const a = Buffer.from(provided, 'utf8');
+  const b = Buffer.from(ADMIN_KEY, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function sanitizeLongText(raw, maxLen = 1500) {
+  return String(raw || '').replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F<>]/g, '').trim().slice(0, maxLen);
+}
+
+function createInitialBugReportsStore() {
+  const now = new Date().toISOString();
+  return {
+    nextReportId: 2,
+    nextCommentId: 2,
+    reports: [
+      {
+        id: 1,
+        category: 'bug',
+        status: 'em_analise',
+        pinned: true,
+        hero: 'Geral',
+        version: 'v5.0.23',
+        title: 'Bem-vindo ao Mural Oficial de Bugs & Opiniões do BRMatched!',
+        description:
+          'Encontrou algum erro em carta, travamento de combate, problema no Online 24h ou tem uma sugestão para melhorar o jogo? Clique em "Reportar Erro / Bug" acima! Todos os jogadores podem comentar, opinar e votar nos relatos, e a equipe ADM responde aqui mesmo acompanhando o status até a correção.',
+        author: 'ADM • BRMATCHED',
+        isAdminAuthor: true,
+        votes: 1,
+        voters: ['seed-adm'],
+        createdAt: now,
+        updatedAt: now,
+        comments: [
+          {
+            id: 1,
+            author: 'ADM • BRMATCHED',
+            isAdmin: true,
+            text: 'Dica: se o erro aconteceu em uma carta ou mapa específico, diga qual Herói e Arena estavam em jogo — assim corrigimos e liberamos no Live Patch ainda mais rápido!',
+            createdAt: now,
+          },
+        ],
+      },
+    ],
+  };
+}
+
+let reportsStore = createInitialBugReportsStore();
+
+function loadReportsStore() {
+  try {
+    if (fs.existsSync(REPORTS_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(REPORTS_FILE, 'utf8'));
+      if (parsed && Array.isArray(parsed.reports)) {
+        reportsStore = {
+          nextReportId: Math.max(1, Number(parsed.nextReportId) || (parsed.reports.length + 1)),
+          nextCommentId: Math.max(1, Number(parsed.nextCommentId) || 1),
+          reports: parsed.reports,
+        };
+      }
+    }
+  } catch (err) {
+    console.warn('[BRMATCHED Reports] Falha ao carregar bug_reports.json:', err?.message || err);
+  }
+}
+
+let gistSyncTimer = null;
+function saveReportsStore() {
+  try {
+    fs.mkdirSync(REPORTS_DATA_DIR, { recursive: true });
+    fs.writeFileSync(REPORTS_FILE, JSON.stringify(reportsStore, null, 2), 'utf8');
+  } catch (err) {
+    console.warn('[BRMATCHED Reports] Falha ao salvar bug_reports.json:', err?.message || err);
+  }
+  // Espelhamento opcional em GitHub Gist (zero perda de dados em reinícios do Render)
+  const ghToken = process.env.GITHUB_TOKEN;
+  const gistId = process.env.REPORTS_GIST_ID;
+  if (ghToken && gistId && typeof fetch === 'function') {
+    clearTimeout(gistSyncTimer);
+    gistSyncTimer = setTimeout(() => {
+      fetch(`https://api.github.com/gists/${encodeURIComponent(gistId)}`, {
+        method: 'PATCH',
+        headers: {
+          Authorization: `Bearer ${ghToken}`,
+          Accept: 'application/vnd.github+json',
+          'Content-Type': 'application/json',
+          'User-Agent': 'brmatched-online-server',
+        },
+        body: JSON.stringify({
+          files: { 'bug_reports.json': { content: JSON.stringify(reportsStore, null, 2) } },
+        }),
+      }).catch(() => {});
+    }, 800);
+  }
+}
+
+async function hydrateReportsFromGistIfConfigured() {
+  const ghToken = process.env.GITHUB_TOKEN;
+  const gistId = process.env.REPORTS_GIST_ID;
+  if (!ghToken || !gistId || typeof fetch !== 'function') return;
+  try {
+    const res = await fetch(`https://api.github.com/gists/${encodeURIComponent(gistId)}`, {
+      headers: {
+        Authorization: `Bearer ${ghToken}`,
+        Accept: 'application/vnd.github+json',
+        'User-Agent': 'brmatched-online-server',
+      },
+    });
+    if (!res.ok) return;
+    const data = await res.json();
+    const raw = data?.files?.['bug_reports.json']?.content;
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (parsed && Array.isArray(parsed.reports) && parsed.reports.length > 0) {
+      reportsStore = parsed;
+      saveReportsStore();
+    }
+  } catch {}
+}
+
+function publicReportView(report, voterId = '') {
+  const voters = Array.isArray(report.voters) ? report.voters : [];
+  return {
+    id: report.id,
+    category: report.category,
+    status: report.status,
+    pinned: !!report.pinned,
+    hero: report.hero || 'Geral',
+    version: report.version || 'v5.0.23',
+    title: report.title,
+    description: report.description,
+    author: report.author,
+    isAdminAuthor: !!report.isAdminAuthor,
+    votes: Number(report.votes || voters.length || 0),
+    votedByMe: !!(voterId && voters.includes(voterId)),
+    createdAt: report.createdAt,
+    updatedAt: report.updatedAt,
+    comments: (Array.isArray(report.comments) ? report.comments : []).map((c) => ({
+      id: c.id,
+      author: c.author,
+      isAdmin: !!c.isAdmin,
+      text: c.text,
+      createdAt: c.createdAt,
+    })),
+  };
+}
+
+loadReportsStore();
+hydrateReportsFromGistIfConfigured();
+
 function randomCode() {
   // Código numérico de 6 dígitos (100000–999999): fácil de ditar e digitar
   return String(crypto.randomInt(100000, 1000000));
@@ -93,8 +252,8 @@ function corsHeaders(req) {
   const origin = req.headers.origin;
   return {
     'Access-Control-Allow-Origin': origin && origin !== 'null' ? origin : '*',
-    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+    'Access-Control-Allow-Methods': 'GET, POST, PATCH, DELETE, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Admin-Key',
     'Access-Control-Max-Age': '86400',
     'X-Content-Type-Options': 'nosniff',
   };
@@ -558,19 +717,183 @@ function createOnlineServer() {
         return sendJson(req, res, 200, {
           ok: true,
           service: 'brmatched-online',
-          version: '5.2.0',
+          version: '5.3.0',
           roomsActive: rooms.size,
           publicRoomsOpen,
           connectedPlayers,
+          reportsCount: reportsStore.reports.length,
           heroesCount: VALID_HEROES_BETA5.size,
           mapsCount: VALID_MAPS_BETA5.size,
           protocolVersions: [4, 5],
-          features: ['publicRooms', 'instantRematch', 'quickEmotes', 'afkTurnTimer'],
+          features: ['publicRooms', 'instantRematch', 'quickEmotes', 'afkTurnTimer', 'bugReportsBoard'],
           retrocompat: {
             beta4: { heroes: VALID_HEROES_BETA4.size, maps: VALID_MAPS_BETA4.size },
             beta5: { heroes: VALID_HEROES_BETA5.size, maps: VALID_MAPS_BETA5.size },
           },
         });
+      }
+
+      // ==================== ROTAS DO MURAL DE BUGS & OPINIÕES ====================
+      if (req.method === 'POST' && u.pathname === '/api/reports/admin/auth') {
+        if (checkRate(req, res, 'adm_auth', 20)) return;
+        const data = await readBody(req, 1024);
+        if (!isValidAdminRequest(req, data.adminKey)) {
+          return sendJson(req, res, 401, { error: 'Chave de ADM inválida.' });
+        }
+        return sendJson(req, res, 200, { ok: true, role: 'admin', label: 'ADM • BRMATCHED' });
+      }
+
+      if (req.method === 'POST' && u.pathname === '/api/reports/admin/import') {
+        if (!isValidAdminRequest(req)) return sendJson(req, res, 403, { error: 'Apenas o ADM pode importar backup.' });
+        const data = await readBody(req, 512 * 1024);
+        if (!Array.isArray(data.reports)) return sendJson(req, res, 400, { error: 'Backup inválido (esperado campo reports[]).' });
+        const maxR = data.reports.reduce((m, r) => Math.max(m, Number(r?.id) || 0), 0);
+        const maxC = data.reports.reduce((m, r) => Math.max(m, ...(Array.isArray(r?.comments) ? r.comments.map(c => Number(c?.id) || 0) : [0])), 0);
+        reportsStore = {
+          nextReportId: Math.max(Number(data.nextReportId) || 1, maxR + 1),
+          nextCommentId: Math.max(Number(data.nextCommentId) || 1, maxC + 1),
+          reports: data.reports.slice(0, 300),
+        };
+        saveReportsStore();
+        return sendJson(req, res, 200, { ok: true, count: reportsStore.reports.length });
+      }
+
+      if (req.method === 'GET' && u.pathname === '/api/reports') {
+        if (checkRate(req, res, 'reports_get', 120)) return;
+        const voterId = sanitizeName(u.searchParams.get('voterId') || '', '');
+        const list = reportsStore.reports
+          .map((r) => publicReportView(r, voterId))
+          .sort((a, b) => {
+            if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+            return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+          });
+        const summary = {
+          total: list.length,
+          open: list.filter((r) => r.status !== 'corrigido').length,
+          inProgress: list.filter((r) => r.status === 'em_analise' || r.status === 'em_correcao').length,
+          fixed: list.filter((r) => r.status === 'corrigido').length,
+        };
+        return sendJson(req, res, 200, { ok: true, summary, reports: list });
+      }
+
+      if (req.method === 'POST' && u.pathname === '/api/reports') {
+        if (checkRate(req, res, 'reports_post', 15)) return;
+        const data = await readBody(req, 16 * 1024);
+        const isAdmin = isValidAdminRequest(req);
+        const category = VALID_REPORT_CATEGORIES.has(data.category) ? data.category : 'bug';
+        const title = sanitizeLongText(data.title, 120);
+        const description = sanitizeLongText(data.description, 1500);
+        const author = isAdmin ? sanitizeName(data.author, 'ADM • BRMATCHED') : sanitizeName(data.author, 'Duelista Anônimo');
+        const hero = sanitizeName(data.hero, 'Geral');
+        const version = sanitizeName(data.version, 'v5.0.23');
+        const voterId = sanitizeName(data.voterId, '');
+        if (title.length < 4) return sendJson(req, res, 400, { error: 'Digite um título com pelo menos 4 caracteres.' });
+        if (description.length < 10) return sendJson(req, res, 400, { error: 'Descreva o erro ou sugestão com pelo menos 10 caracteres.' });
+        const now = new Date().toISOString();
+        const report = {
+          id: reportsStore.nextReportId++,
+          category,
+          status: 'novo',
+          pinned: isAdmin && !!data.pinned,
+          hero,
+          version,
+          title,
+          description,
+          author: isAdmin ? 'ADM • BRMATCHED' : author,
+          isAdminAuthor: isAdmin,
+          votes: 1,
+          voters: voterId ? [voterId] : [],
+          createdAt: now,
+          updatedAt: now,
+          comments: [],
+        };
+        reportsStore.reports.unshift(report);
+        if (reportsStore.reports.length > 300) reportsStore.reports.length = 300;
+        saveReportsStore();
+        return sendJson(req, res, 201, { ok: true, report: publicReportView(report, voterId) });
+      }
+
+      const repMatch = u.pathname.match(/^\/api\/reports\/(\d+)(?:\/(comments|vote)(?:\/(\d+))?)?$/);
+      if (repMatch) {
+        const repId = Number(repMatch[1]);
+        const sub = repMatch[2] || '';
+        const subId = repMatch[3] ? Number(repMatch[3]) : 0;
+        const idx = reportsStore.reports.findIndex((r) => r.id === repId);
+        if (idx < 0) return sendJson(req, res, 404, { error: 'Relato não encontrado.' });
+        const report = reportsStore.reports[idx];
+
+        // Comentar / opinar (público ou resposta oficial do ADM)
+        if (sub === 'comments' && !subId && req.method === 'POST') {
+          if (checkRate(req, res, 'reports_comment', 30)) return;
+          const data = await readBody(req, 8 * 1024);
+          const isAdmin = isValidAdminRequest(req);
+          const text = sanitizeLongText(data.text, 1000);
+          if (text.length < 2) return sendJson(req, res, 400, { error: 'Escreva um comentário antes de enviar.' });
+          const author = isAdmin ? 'ADM • BRMATCHED' : sanitizeName(data.author, 'Duelista');
+          const now = new Date().toISOString();
+          const comment = {
+            id: reportsStore.nextCommentId++,
+            author,
+            isAdmin,
+            text,
+            createdAt: now,
+          };
+          if (!Array.isArray(report.comments)) report.comments = [];
+          report.comments.push(comment);
+          if (isAdmin && data.newStatus && VALID_REPORT_STATUSES.has(data.newStatus)) {
+            report.status = data.newStatus;
+          }
+          report.updatedAt = now;
+          saveReportsStore();
+          return sendJson(req, res, 201, { ok: true, comment, report: publicReportView(report, sanitizeName(data.voterId, '')) });
+        }
+
+        // Excluir comentário (ADM)
+        if (sub === 'comments' && subId && req.method === 'DELETE') {
+          if (!isValidAdminRequest(req)) return sendJson(req, res, 403, { error: 'Apenas o ADM pode remover comentários.' });
+          report.comments = (report.comments || []).filter((c) => c.id !== subId);
+          report.updatedAt = new Date().toISOString();
+          saveReportsStore();
+          return sendJson(req, res, 200, { ok: true, report: publicReportView(report) });
+        }
+
+        // Votar ("Também tive esse bug / Apoiar")
+        if (sub === 'vote' && req.method === 'POST') {
+          if (checkRate(req, res, 'reports_vote', 60)) return;
+          const data = await readBody(req, 1024);
+          const ip = req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.socket.remoteAddress || 'anon';
+          const voterId = sanitizeName(data.voterId, '') || `ip:${ip}`;
+          if (!Array.isArray(report.voters)) report.voters = [];
+          const pos = report.voters.indexOf(voterId);
+          if (pos >= 0) {
+            report.voters.splice(pos, 1);
+            report.votes = Math.max(0, Number(report.votes || 1) - 1);
+          } else {
+            report.voters.push(voterId);
+            report.votes = Number(report.votes || 0) + 1;
+          }
+          saveReportsStore();
+          return sendJson(req, res, 200, { ok: true, report: publicReportView(report, voterId) });
+        }
+
+        // Atualizar status / fixar (ADM)
+        if (!sub && req.method === 'PATCH') {
+          if (!isValidAdminRequest(req)) return sendJson(req, res, 403, { error: 'Apenas o ADM pode alterar status ou fixar.' });
+          const data = await readBody(req, 2048);
+          if (data.status && VALID_REPORT_STATUSES.has(data.status)) report.status = data.status;
+          if (typeof data.pinned === 'boolean') report.pinned = data.pinned;
+          report.updatedAt = new Date().toISOString();
+          saveReportsStore();
+          return sendJson(req, res, 200, { ok: true, report: publicReportView(report) });
+        }
+
+        // Excluir relato (ADM)
+        if (!sub && req.method === 'DELETE') {
+          if (!isValidAdminRequest(req)) return sendJson(req, res, 403, { error: 'Apenas o ADM pode remover relatos.' });
+          reportsStore.reports.splice(idx, 1);
+          saveReportsStore();
+          return sendJson(req, res, 200, { ok: true, deletedId: repId });
+        }
       }
 
       // Listar salas públicas abertas (e partidas públicas assistíveis)
