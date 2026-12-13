@@ -357,6 +357,8 @@ function publicRoomView(room, seat) {
     score: { 1: Number(room.score?.[1] || 0), 2: Number(room.score?.[2] || 0) },
     turnTimerSec: Number(room.turnTimerSec || 0),
     turnStartedAt: room.turnStartedAt || null,
+    consecutiveTimeouts: { 1: Number(room.consecutiveTimeouts?.[1] || 0), 2: Number(room.consecutiveTimeouts?.[2] || 0) },
+    rematchInstantId: room.rematchInstantId || null,
     spectatorsCount: specs.length,
     spectators: specs.map(s => ({ name: s.name, connected: s.clients.size > 0 })),
     players: [1, 2].map(s => {
@@ -368,6 +370,7 @@ function publicRoomView(room, seat) {
         ready: !!p.ready,
         connected: p.clients.size > 0,
         rematchVote: !!p.rematchVote,
+        rematchMode: p.rematchMode || null,
       } : null;
     }),
     chat: room.chat.slice(-40),
@@ -555,13 +558,14 @@ function createOnlineServer() {
         return sendJson(req, res, 200, {
           ok: true,
           service: 'brmatched-online',
-          version: '5.1.0',
+          version: '5.2.0',
           roomsActive: rooms.size,
           publicRoomsOpen,
           connectedPlayers,
           heroesCount: VALID_HEROES_BETA5.size,
           mapsCount: VALID_MAPS_BETA5.size,
           protocolVersions: [4, 5],
+          features: ['publicRooms', 'instantRematch', 'quickEmotes', 'afkTurnTimer'],
           retrocompat: {
             beta4: { heroes: VALID_HEROES_BETA4.size, maps: VALID_MAPS_BETA4.size },
             beta5: { heroes: VALID_HEROES_BETA5.size, maps: VALID_MAPS_BETA5.size },
@@ -606,11 +610,13 @@ function createOnlineServer() {
           scoredMatchSeed: null,
           turnTimerSec,
           turnStartedAt: null,
+          consecutiveTimeouts: { 1: 0, 2: 0 },
+          rematchInstantId: null,
           spectators: new Map(),
           createdAt: Date.now(),
           updatedAt: Date.now(),
           players: {
-            1: { seat: 1, name, token, heroId: allowedHeroes.has(data.heroId) ? data.heroId : 'sherlock', ready: false, rematchVote: false, clients: new Set() },
+            1: { seat: 1, name, token, heroId: allowedHeroes.has(data.heroId) ? data.heroId : 'sherlock', ready: false, rematchVote: false, rematchMode: null, lastEmoteAt: 0, clients: new Set() },
             2: null,
           },
           chat: [{
@@ -672,6 +678,8 @@ function createOnlineServer() {
           heroId: joinHeroSet.has(data.heroId) ? data.heroId : defaultHero,
           ready: false,
           rematchVote: false,
+          rematchMode: null,
+          lastEmoteAt: 0,
           clients: new Set(),
         };
         room.chat.push({ id: room.chat.length + 1, seat: 0, author: 'Sistema', text: `${name} entrou na sala!`, at: Date.now() });
@@ -684,8 +692,8 @@ function createOnlineServer() {
         });
       }
 
-      // Rotas de uma sala específica: /api/rooms/:code/(events|state|lobby|sync|peek|chat|rematch|leave)
-      const m = u.pathname.match(/^\/api\/rooms\/([A-Z0-9]{6})(?:\/(events|lobby|sync|peek|chat|rematch|leave))?$/i);
+      // Rotas de uma sala específica: /api/rooms/:code/(events|state|lobby|sync|peek|chat|rematch|claim-timeout|leave)
+      const m = u.pathname.match(/^\/api\/rooms\/([A-Z0-9]{6})(?:\/(events|lobby|sync|peek|chat|rematch|claim-timeout|leave))?$/i);
       if (!m) return sendJson(req, res, 404, { error: 'Rota não encontrada.' });
       const [, rawCode, action] = m;
 
@@ -798,8 +806,12 @@ function createOnlineServer() {
           room.revision = 1;
           room.matchSeed = crypto.randomInt(1, 2147483640);
           room.turnStartedAt = Date.now();
+          room.consecutiveTimeouts = { 1: 0, 2: 0 };
+          room.rematchInstantId = null;
           room.players[1].rematchVote = false;
+          room.players[1].rematchMode = null;
           room.players[2].rematchVote = false;
+          room.players[2].rematchMode = null;
           if (data.initialState && typeof data.initialState === 'object') {
             room.gameState = deepClone(data.initialState);
           } else {
@@ -839,6 +851,8 @@ function createOnlineServer() {
         room.gameState.lastActorSeat = seat;
         room.gameState.lastEvent = data.eventLabel || '';
         room.revision += 1;
+        if (!room.consecutiveTimeouts) room.consecutiveTimeouts = { 1: 0, 2: 0 };
+        if (seat === 1 || seat === 2) room.consecutiveTimeouts[seat] = 0;
         const nextControl = getControllingSeat(room.gameState);
         if (room.gameState.activePlayer !== prevActive || nextControl !== prevControl) {
           room.turnStartedAt = Date.now();
@@ -887,39 +901,148 @@ function createOnlineServer() {
         return sendJson(req, res, 200, { ok: true, hand: oppHand });
       }
 
-      // Chat rápido da sala (jogadores e espectadores)
+      // Chat rápido / Emotes táticos da sala (jogadores e espectadores)
       if (action === 'chat' && req.method === 'POST') {
         if (checkRate(req, res, 'chat', 60)) return;
         const { room, seat, isSpectator, player } = getAuthRoom(req, rawCode);
         const data = await readBody(req, 2048);
-        const text = String(data.text || '').replace(/[\r\n\t<>]/g, '').trim().slice(0, 160);
+        const isEmote = !!data.isEmote;
+        const text = String(data.text || '').replace(/[\r\n\t<>]/g, '').trim().slice(0, isEmote ? 64 : 160);
         if (!text) return sendJson(req, res, 400, { error: 'Mensagem vazia.' });
+        const now = Date.now();
+        if (isEmote) {
+          const lastAt = Number(player.lastEmoteAt || 0);
+          if (now - lastAt < 1800) {
+            return sendJson(req, res, 429, { error: 'Aguarde um instante antes de enviar outro emote.' });
+          }
+          player.lastEmoteAt = now;
+        }
         const author = isSpectator ? `👁️ ${player.name}` : player.name;
-        room.chat.push({ id: room.chat.length + 1, seat: isSpectator ? 3 : seat, author, text, at: Date.now() });
+        room.chat.push({ id: room.chat.length + 1, seat: isSpectator ? 3 : seat, author, text, isEmote, at: now });
         if (room.chat.length > 60) room.chat.splice(0, room.chat.length - 60);
         broadcastRoom(room, 'chat');
         return sendJson(req, res, 200, { ok: true });
       }
 
-      // Revanche (volta para o lobby ou reinicia quando ambos votam)
+      // Revanche (1 clique instantânea com mesmos heróis OU troca de heróis no lobby)
       if (action === 'rematch' && req.method === 'POST') {
         const { room, seat, isSpectator, player } = getAuthRoom(req, rawCode);
         if (isSpectator) return sendJson(req, res, 403, { error: 'Espectadores não podem votar revanche.' });
+        const data = await readBody(req, 1024);
+        const requestedMode = data.mode === 'instant' ? 'instant' : 'lobby';
+        const alreadyVotedSame = player.rematchVote && player.rematchMode === requestedMode;
         player.rematchVote = true;
-        room.chat.push({ id: room.chat.length + 1, seat: 0, author: 'Sistema', text: `${player.name} pediu revanche!`, at: Date.now() });
+        player.rematchMode = requestedMode;
+        if (!alreadyVotedSame) {
+          room.chat.push({
+            id: room.chat.length + 1,
+            seat: 0,
+            author: 'Sistema',
+            text: requestedMode === 'instant'
+              ? `🔄 ${player.name} quer JOGAR NOVAMENTE (mesmos heróis)!`
+              : `🎭 ${player.name} pediu revanche no lobby (trocar heróis)!`,
+            at: Date.now(),
+          });
+        }
         if (room.players[1]?.rematchVote && room.players[2]?.rematchVote) {
+          const bothInstant = room.players[1].rematchMode === 'instant' && room.players[2].rematchMode === 'instant';
           room.phase = 'LOBBY';
           room.gameState = null;
           room.turnStartedAt = null;
+          room.consecutiveTimeouts = { 1: 0, 2: 0 };
           room.revision += 1;
-          room.players[1].ready = false;
-          room.players[2].ready = false;
+          room.players[1].ready = bothInstant;
+          room.players[2].ready = bothInstant;
           room.players[1].rematchVote = false;
+          room.players[1].rematchMode = null;
           room.players[2].rematchVote = false;
-          room.chat.push({ id: room.chat.length + 1, seat: 0, author: 'Sistema', text: `🔄 Revanche aceita! Placar atual: ${room.score[1]} × ${room.score[2]}. Escolham os heróis no lobby.`, at: Date.now() });
+          room.players[2].rematchMode = null;
+          room.rematchInstantId = bothInstant ? Date.now() : null;
+          room.chat.push({
+            id: room.chat.length + 1,
+            seat: 0,
+            author: 'Sistema',
+            text: bothInstant
+              ? `⚡ Revanche em 1 clique aceita! Iniciando novo duelo com os mesmos heróis (Placar: ${room.score[1]} × ${room.score[2]})...`
+              : `🔄 Revanche aceita! Placar atual: ${room.score[1]} × ${room.score[2]}. Escolham os heróis no lobby.`,
+            at: Date.now(),
+          });
         }
         broadcastRoom(room, 'room');
         return sendJson(req, res, 200, { ok: true, room: publicRoomView(room, seat) });
+      }
+
+      // Reivindicação autoritativa de timeout AFK quando o adversário estourou o relógio de turno
+      if (action === 'claim-timeout' && req.method === 'POST') {
+        if (checkRate(req, res, 'timeout', 30)) return;
+        const { room, seat, isSpectator } = getAuthRoom(req, rawCode);
+        if (isSpectator) return sendJson(req, res, 403, { error: 'Espectadores não podem reivindicar timeout.' });
+        if (room.phase !== 'PLAYING' || !room.gameState || room.gameState.isGameOver) {
+          return sendJson(req, res, 409, { error: 'A partida não está em andamento.' });
+        }
+        const timerSec = Number(room.turnTimerSec || 0);
+        if (timerSec <= 0 || !room.turnStartedAt) {
+          return sendJson(req, res, 400, { error: 'Esta sala está no modo Livre (sem relógio de turno).' });
+        }
+        const afkSeat = getControllingSeat(room.gameState);
+        if (afkSeat === seat) {
+          return sendJson(req, res, 409, { error: 'É a sua própria vez de agir.' });
+        }
+        const graceMs = 5000; // 5s de margem de segurança para latência e auto-timeout do cliente
+        const elapsedMs = Date.now() - Number(room.turnStartedAt);
+        if (elapsedMs < (timerSec * 1000 + graceMs)) {
+          const waitSec = Math.ceil((timerSec * 1000 + graceMs - elapsedMs) / 1000);
+          return sendJson(req, res, 409, { error: `Aguarde ${waitSec}s de margem antes de pular o turno AFK.` });
+        }
+        if (!room.consecutiveTimeouts) room.consecutiveTimeouts = { 1: 0, 2: 0 };
+        room.consecutiveTimeouts[afkSeat] = Number(room.consecutiveTimeouts[afkSeat] || 0) + 1;
+        const afkName = room.players[afkSeat]?.name || `Jogador ${afkSeat}`;
+        const claimantName = room.players[seat]?.name || `Jogador ${seat}`;
+        room.revision += 1;
+
+        if (room.consecutiveTimeouts[afkSeat] >= 2) {
+          // 2 timeouts seguidos sem responder -> Vitória por W.O. (AFK)
+          const afkKey = afkSeat === 1 ? 'fighter1' : 'fighter2';
+          if (room.gameState[afkKey]) room.gameState[afkKey].hp = 0;
+          room.gameState.isGameOver = true;
+          room.gameState.interactionState = 'IDLE';
+          room.gameState.lastActorSeat = 0;
+          room.gameState.lastEvent = `timeout_wo_${afkSeat}`;
+          room.phase = 'FINISHED';
+          if (room.scoredMatchSeed !== room.matchSeed) {
+            room.scoredMatchSeed = room.matchSeed;
+            room.score[seat] = Number(room.score[seat] || 0) + 1;
+          }
+          room.chat.push({
+            id: room.chat.length + 1,
+            seat: 0,
+            author: 'Sistema',
+            text: `⏱️ Vitória por W.O. de ${claimantName}! ${afkName} ficou inativo (AFK) por 2 turnos seguidos. Placar: ${room.score[1]} × ${room.score[2]}.`,
+            at: Date.now(),
+          });
+        } else {
+          // 1º timeout AFK -> limpa estados travados e passa o turno com segurança para o adversário
+          room.gameState.activePlayer = seat;
+          room.gameState.actionsLeft = 2;
+          room.gameState.interactionState = 'IDLE';
+          room.gameState.pendingAttackCard = null;
+          room.gameState.pendingDefenseCard = null;
+          room.gameState.pendingArthurBoostCard = null;
+          room.gameState.pendingOnlineEffect = null;
+          room.gameState.revealHandToSeat = 0;
+          room.gameState.lastActorSeat = 0;
+          room.gameState.lastEvent = `timeout_skip_${afkSeat}`;
+          room.turnStartedAt = Date.now();
+          room.chat.push({
+            id: room.chat.length + 1,
+            seat: 0,
+            author: 'Sistema',
+            text: `⏱️ Tempo esgotado! ${afkName} não respondeu — turno passado para ${claimantName} (aviso AFK 1/2).`,
+            at: Date.now(),
+          });
+        }
+        broadcastRoom(room, 'state');
+        return sendJson(req, res, 200, { ok: true, revision: room.revision, room: publicRoomView(room, seat) });
       }
 
       // Sair da sala
