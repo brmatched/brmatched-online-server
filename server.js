@@ -82,6 +82,172 @@ const ADMIN_KEY = String(process.env.BRM_ADMIN_KEY || 'brmatched-adm-2026').trim
 const VALID_REPORT_CATEGORIES = new Set(['bug', 'erro_carta', 'online', 'sugestao']);
 const VALID_REPORT_STATUSES = new Set(['novo', 'em_analise', 'em_correcao', 'corrigido']);
 
+// ==================== NOTIFICAÇÕES AUTOMÁTICAS DISCORD (WEBHOOKS) ====================
+const HERO_LABELS = {
+  medusa: 'Medusa',
+  arthur: 'Rei Arthur',
+  alice: 'Alice',
+  sinbad: 'Sinbad',
+  bigfoot: 'Pé-Grande',
+  robinhood: 'Robin Hood',
+  sherlock: 'Sherlock Holmes',
+  dracula: 'Drácula',
+  invisible: 'Homem Invisível',
+  jekyll: 'Jekyll & Hyde',
+  beowulf: 'Beowulf',
+  littlered: 'Chapeuzinho Vermelho',
+  aquiles: 'Aquiles & Pátroclo',
+  maria_sangrenta: 'Bloody Mary',
+  sun_wukong: 'Sun Wukong',
+  yennenga: 'Yennenga',
+};
+
+const MAP_LABELS = {
+  marmoreal: 'Marmoreal',
+  sarpedon: 'Sarpedon',
+  floresta_sherwood: 'Floresta de Sherwood',
+  yukon: 'Yukon',
+  soho: 'Soho',
+  mansao_baskerville: 'Mansão Baskerville',
+  heorot: 'Heorot',
+  jardins_suspensos: 'Jardins Suspensos',
+};
+
+const REPORT_CATEGORY_META = {
+  bug: { label: '🐛 Bug no Jogo', color: 0xe62429 },
+  erro_carta: { label: '🃏 Erro em Carta / Regra', color: 0xff7a18 },
+  online: { label: '🌐 Online 24h', color: 0x24d1ff },
+  sugestao: { label: '💡 Sugestão / Melhoria', color: 0xf5c542 },
+};
+
+const REPORT_STATUS_LABELS = {
+  novo: '🆕 Novo',
+  em_analise: '🔎 Em Análise',
+  em_correcao: '🛠️ Em Correção',
+  corrigido: '✅ Corrigido',
+};
+
+function getRoomsWebhookUrl() {
+  return String(process.env.DISCORD_ROOMS_WEBHOOK_URL || '').trim();
+}
+
+function getBugsWebhookUrl() {
+  return String(process.env.DISCORD_BUGS_WEBHOOK_URL || '').trim();
+}
+
+function isAllowedWebhookUrl(url) {
+  return (
+    /^https:\/\/(?:ptb\.|canary\.)?(?:discord\.com|discordapp\.com)\/api\/webhooks\/\d+\/[A-Za-z0-9_-]+/.test(url) ||
+    /^http:\/\/127\.0\.0\.1:\d+\//.test(url)
+  );
+}
+
+async function postDiscordWebhook(url, payload) {
+  if (!url || !isAllowedWebhookUrl(url)) return false;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 6000);
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+    return res.ok;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function notifyDiscordPublicRoom(room) {
+  const url = getRoomsWebhookUrl();
+  if (!url || !room?.isPublic) return;
+  const p1 = room.players?.[1];
+  const heroName = HERO_LABELS[p1?.heroId] || p1?.heroId || 'Herói';
+  const mapName = MAP_LABELS[room.mapId] || room.mapId || 'Arena';
+  const timerLabel = room.turnTimerSec ? `⏱️ ${room.turnTimerSec}s por turno` : '♾️ Tempo Livre';
+  void postDiscordWebhook(url, {
+    username: 'BRMatched • Salas Online 24h',
+    avatar_url: 'https://brmatched.github.io/images/brmatched-logo-sm.png',
+    embeds: [
+      {
+        title: '⚔️ Nova Sala Pública Aberta no Online 24h!',
+        description:
+          `**${p1?.name || 'Um duelista'}** abriu uma sala pública e está aguardando adversário!\n` +
+          'Abra o **BRMatched → Online 24h → Salas Públicas** para entrar em 1 clique ou digite o código abaixo.',
+        color: 0x10d876,
+        fields: [
+          { name: '🔑 Código da Sala', value: `\`${room.code}\``, inline: true },
+          { name: '🛡️ Herói', value: heroName, inline: true },
+          { name: '🗺️ Arena', value: mapName, inline: true },
+          { name: '⏱️ Relógio', value: timerLabel, inline: true },
+          { name: '📦 Versão', value: room.protocolVersion >= 5 ? 'Beta 5.0' : 'Beta 4.0', inline: true },
+        ],
+        footer: { text: 'BRMatched Online 24h • https://brmatched.github.io/' },
+        timestamp: new Date().toISOString(),
+      },
+    ],
+  });
+}
+
+function notifyDiscordNewReport(report) {
+  const url = getBugsWebhookUrl();
+  if (!url || !report) return;
+  const meta = REPORT_CATEGORY_META[report.category] || REPORT_CATEGORY_META.bug;
+  const desc = String(report.description || '').slice(0, 420);
+  void postDiscordWebhook(url, {
+    username: 'BRMatched • Mural de Bugs',
+    avatar_url: 'https://brmatched.github.io/images/brmatched-logo-sm.png',
+    embeds: [
+      {
+        title: `${meta.label} — #${report.id}: ${String(report.title || '').slice(0, 120)}`,
+        url: 'https://brmatched.github.io/bugs',
+        description: desc.length < String(report.description || '').length ? `${desc}...` : desc,
+        color: meta.color,
+        fields: [
+          { name: '👤 Autor', value: report.author || 'Duelista', inline: true },
+          { name: '🛡️ Herói', value: report.hero || 'Geral', inline: true },
+          { name: '📦 Versão', value: report.version || 'v5.0.23', inline: true },
+          { name: '📌 Status', value: REPORT_STATUS_LABELS[report.status] || '🆕 Novo', inline: true },
+        ],
+        footer: { text: 'Opine ou responda no site: https://brmatched.github.io/bugs' },
+        timestamp: report.createdAt || new Date().toISOString(),
+      },
+    ],
+  });
+}
+
+function notifyDiscordNewComment(report, comment) {
+  const url = getBugsWebhookUrl();
+  if (!url || !report || !comment) return;
+  const isAdm = !!comment.isAdmin;
+  const text = String(comment.text || '').slice(0, 380);
+  void postDiscordWebhook(url, {
+    username: 'BRMatched • Mural de Bugs',
+    avatar_url: 'https://brmatched.github.io/images/brmatched-logo-sm.png',
+    embeds: [
+      {
+        title: isAdm
+          ? `🛡️ Resposta Oficial do ADM no relato #${report.id}`
+          : `💬 Nova opinião no relato #${report.id}`,
+        url: 'https://brmatched.github.io/bugs',
+        description:
+          `**Relato:** ${String(report.title || '').slice(0, 110)}\n\n` +
+          `> ${text.replace(/\n/g, '\n> ')}`,
+        color: isAdm ? 0xf5c542 : 0x38bdf8,
+        fields: [
+          { name: isAdm ? '🛡️ Respondido por' : '👤 Opinião de', value: comment.author || 'Duelista', inline: true },
+          { name: '📌 Status atual', value: REPORT_STATUS_LABELS[report.status] || report.status, inline: true },
+        ],
+        footer: { text: 'Veja a discussão completa em https://brmatched.github.io/bugs' },
+        timestamp: comment.createdAt || new Date().toISOString(),
+      },
+    ],
+  });
+}
+
 function isValidAdminRequest(req, explicitKey = null) {
   const provided = String(explicitKey ?? req.headers['x-admin-key'] ?? '').trim();
   if (!provided || !ADMIN_KEY) return false;
@@ -717,7 +883,7 @@ function createOnlineServer() {
         return sendJson(req, res, 200, {
           ok: true,
           service: 'brmatched-online',
-          version: '5.3.0',
+          version: '5.4.0',
           roomsActive: rooms.size,
           publicRoomsOpen,
           connectedPlayers,
@@ -725,7 +891,11 @@ function createOnlineServer() {
           heroesCount: VALID_HEROES_BETA5.size,
           mapsCount: VALID_MAPS_BETA5.size,
           protocolVersions: [4, 5],
-          features: ['publicRooms', 'instantRematch', 'quickEmotes', 'afkTurnTimer', 'bugReportsBoard'],
+          features: ['publicRooms', 'instantRematch', 'quickEmotes', 'afkTurnTimer', 'bugReportsBoard', 'discordWebhooks'],
+          webhooks: {
+            rooms: Boolean(getRoomsWebhookUrl()),
+            bugs: Boolean(getBugsWebhookUrl()),
+          },
           retrocompat: {
             beta4: { heroes: VALID_HEROES_BETA4.size, maps: VALID_MAPS_BETA4.size },
             beta5: { heroes: VALID_HEROES_BETA5.size, maps: VALID_MAPS_BETA5.size },
@@ -810,6 +980,7 @@ function createOnlineServer() {
         reportsStore.reports.unshift(report);
         if (reportsStore.reports.length > 300) reportsStore.reports.length = 300;
         saveReportsStore();
+        notifyDiscordNewReport(report);
         return sendJson(req, res, 201, { ok: true, report: publicReportView(report, voterId) });
       }
 
@@ -845,6 +1016,7 @@ function createOnlineServer() {
           }
           report.updatedAt = now;
           saveReportsStore();
+          notifyDiscordNewComment(report, comment);
           return sendJson(req, res, 201, { ok: true, comment, report: publicReportView(report, sanitizeName(data.voterId, '')) });
         }
 
@@ -954,11 +1126,55 @@ function createOnlineServer() {
           gameState: null,
         };
         rooms.set(code, room);
+        if (room.isPublic) notifyDiscordPublicRoom(room);
         return sendJson(req, res, 201, {
           roomCode: code,
           seat: 1,
           token,
           room: publicRoomView(room, 1),
+        });
+      }
+
+      // Teste manual dos Webhooks do Discord (protegido por chave ADM)
+      if (req.method === 'POST' && u.pathname === '/api/discord/test') {
+        if (!isValidAdminRequest(req)) return sendJson(req, res, 403, { error: 'Apenas o ADM pode testar webhooks.' });
+        const roomsUrl = getRoomsWebhookUrl();
+        const bugsUrl = getBugsWebhookUrl();
+        const [roomsOk, bugsOk] = await Promise.all([
+          roomsUrl
+            ? postDiscordWebhook(roomsUrl, {
+                username: 'BRMatched • Salas Online 24h',
+                avatar_url: 'https://brmatched.github.io/images/brmatched-logo-sm.png',
+                embeds: [
+                  {
+                    title: '🟢 Avisos de Salas Públicas Online 24h conectados!',
+                    description: 'A partir de agora, sempre que alguém abrir uma **Sala Pública** no BRMatched, o código e o herói vão aparecer automaticamente aqui em `#procurar-duelo`!',
+                    color: 0x10d876,
+                    timestamp: new Date().toISOString(),
+                  },
+                ],
+              })
+            : Promise.resolve(false),
+          bugsUrl
+            ? postDiscordWebhook(bugsUrl, {
+                username: 'BRMatched • Mural de Bugs',
+                avatar_url: 'https://brmatched.github.io/images/brmatched-logo-sm.png',
+                embeds: [
+                  {
+                    title: '🟢 Avisos do Mural de Bugs & Opiniões conectados!',
+                    url: 'https://brmatched.github.io/bugs',
+                    description: 'Novos relatos de bugs, opiniões da comunidade e respostas oficiais do **ADM • BRMATCHED** em `https://brmatched.github.io/bugs` serão anunciados automaticamente aqui!',
+                    color: 0xf5c542,
+                    timestamp: new Date().toISOString(),
+                  },
+                ],
+              })
+            : Promise.resolve(false),
+        ]);
+        return sendJson(req, res, 200, {
+          ok: true,
+          configured: { rooms: Boolean(roomsUrl), bugs: Boolean(bugsUrl) },
+          sent: { rooms: roomsOk, bugs: bugsOk },
         });
       }
 
