@@ -45,7 +45,10 @@ const VALID_MAPS_BETA4 = new Set([
 const VALID_MAPS_BETA5 = new Set([
   ...VALID_MAPS_BETA4, 'jardins_suspensos'
 ]);
-const VALID_MAPS = VALID_MAPS_BETA5;
+const VALID_MAPS_BETA6 = new Set([
+  ...VALID_MAPS_BETA5, 'mina_rei_salomao'
+]);
+const VALID_MAPS = VALID_MAPS_BETA6;
 
 const VALID_HEROES_BETA4 = new Set([
   'medusa', 'arthur', 'alice', 'sinbad', 'bigfoot', 'robinhood',
@@ -55,13 +58,21 @@ const VALID_HEROES_BETA5 = new Set([
   ...VALID_HEROES_BETA4,
   'aquiles', 'maria_sangrenta', 'sun_wukong', 'yennenga'
 ]);
-const VALID_HEROES = VALID_HEROES_BETA5;
+const VALID_HEROES_BETA6 = new Set([
+  ...VALID_HEROES_BETA5,
+  'houdini', 'genio'
+]);
+const VALID_HEROES = VALID_HEROES_BETA6;
 
 function getHeroSetForRoom(room) {
-  return Number(room?.protocolVersion || 4) >= 5 ? VALID_HEROES_BETA5 : VALID_HEROES_BETA4;
+  const p = Number(room?.protocolVersion || 4);
+  if (p >= 6) return VALID_HEROES_BETA6;
+  return p >= 5 ? VALID_HEROES_BETA5 : VALID_HEROES_BETA4;
 }
 function getMapSetForRoom(room) {
-  return Number(room?.protocolVersion || 4) >= 5 ? VALID_MAPS_BETA5 : VALID_MAPS_BETA4;
+  const p = Number(room?.protocolVersion || 4);
+  if (p >= 6) return VALID_MAPS_BETA6;
+  return p >= 5 ? VALID_MAPS_BETA5 : VALID_MAPS_BETA4;
 }
 const VALID_TURN_TIMERS = new Set([0, 60, 90]);
 const MAX_SPECTATORS = 6;
@@ -100,6 +111,8 @@ const HERO_LABELS = {
   maria_sangrenta: 'Bloody Mary',
   sun_wukong: 'Sun Wukong',
   yennenga: 'Yennenga',
+  houdini: 'Houdini & Bess',
+  genio: 'O Gênio',
 };
 
 const MAP_LABELS = {
@@ -111,6 +124,7 @@ const MAP_LABELS = {
   mansao_baskerville: 'Mansão Baskerville',
   heorot: 'Heorot',
   jardins_suspensos: 'Jardins Suspensos',
+  mina_rei_salomao: 'Mina do Rei Salomão',
 };
 
 const REPORT_CATEGORY_META = {
@@ -183,7 +197,7 @@ function notifyDiscordPublicRoom(room) {
           { name: '🛡️ Herói', value: heroName, inline: true },
           { name: '🗺️ Arena', value: mapName, inline: true },
           { name: '⏱️ Relógio', value: timerLabel, inline: true },
-          { name: '📦 Versão', value: room.protocolVersion >= 5 ? 'Beta 5.0' : 'Beta 4.0', inline: true },
+          { name: '📦 Versão', value: room.protocolVersion >= 6 ? 'Beta 6.0' : (room.protocolVersion >= 5 ? 'Beta 5.0' : 'Beta 4.0'), inline: true },
         ],
         footer: { text: 'BRMatched Online 24h • https://brmatched.github.io/' },
         timestamp: new Date().toISOString(),
@@ -810,7 +824,7 @@ function serveStatic(req, res, u) {
         version: '5.0.0',
         mode: 'api',
         roomsActive: rooms.size,
-        protocolVersions: [4, 5],
+        protocolVersions: [4, 5, 6],
         health: '/api/health',
       });
     }
@@ -883,15 +897,15 @@ function createOnlineServer() {
         return sendJson(req, res, 200, {
           ok: true,
           service: 'brmatched-online',
-          version: '5.4.0',
+          version: '6.0.0',
           roomsActive: rooms.size,
           publicRoomsOpen,
           connectedPlayers,
           reportsCount: reportsStore.reports.length,
-          heroesCount: VALID_HEROES_BETA5.size,
-          mapsCount: VALID_MAPS_BETA5.size,
-          protocolVersions: [4, 5],
-          features: ['publicRooms', 'instantRematch', 'quickEmotes', 'afkTurnTimer', 'bugReportsBoard', 'discordWebhooks'],
+          heroesCount: VALID_HEROES_BETA6.size,
+          mapsCount: VALID_MAPS_BETA6.size,
+          protocolVersions: [4, 5, 6],
+          features: ['publicRooms', 'instantRematch', 'quickEmotes', 'afkTurnTimer', 'bugReportsBoard', 'discordWebhooks', 'beta6HoudiniGenio'],
           webhooks: {
             rooms: Boolean(getRoomsWebhookUrl()),
             bugs: Boolean(getBugsWebhookUrl()),
@@ -899,6 +913,7 @@ function createOnlineServer() {
           retrocompat: {
             beta4: { heroes: VALID_HEROES_BETA4.size, maps: VALID_MAPS_BETA4.size },
             beta5: { heroes: VALID_HEROES_BETA5.size, maps: VALID_MAPS_BETA5.size },
+            beta6: { heroes: VALID_HEROES_BETA6.size, maps: VALID_MAPS_BETA6.size },
           },
         });
       }
@@ -1072,7 +1087,7 @@ function createOnlineServer() {
       if (req.method === 'GET' && u.pathname === '/api/rooms/public') {
         if (checkRate(req, res, 'public_list', 120)) return;
         const maxProtoParam = u.searchParams.get('protocol');
-        const maxProto = maxProtoParam ? Number(maxProtoParam) : 5;
+        const maxProto = maxProtoParam ? Number(maxProtoParam) : 6;
         return sendJson(req, res, 200, {
           ok: true,
           serverNow: Date.now(),
@@ -1090,9 +1105,10 @@ function createOnlineServer() {
         const name = sanitizeName(data.playerName, 'Jogador 1');
         const turnTimerSec = VALID_TURN_TIMERS.has(Number(data.turnTimerSec)) ? Number(data.turnTimerSec) : 0;
         const isPublic = !!data.isPublic;
-        const protocolVersion = Number(data.protocolVersion) >= 5 ? 5 : 4;
-        const allowedMaps = protocolVersion >= 5 ? VALID_MAPS_BETA5 : VALID_MAPS_BETA4;
-        const allowedHeroes = protocolVersion >= 5 ? VALID_HEROES_BETA5 : VALID_HEROES_BETA4;
+        const reqProto = Number(data.protocolVersion || 4);
+        const protocolVersion = reqProto >= 6 ? 6 : (reqProto >= 5 ? 5 : 4);
+        const allowedMaps = protocolVersion >= 6 ? VALID_MAPS_BETA6 : (protocolVersion >= 5 ? VALID_MAPS_BETA5 : VALID_MAPS_BETA4);
+        const allowedHeroes = protocolVersion >= 6 ? VALID_HEROES_BETA6 : (protocolVersion >= 5 ? VALID_HEROES_BETA5 : VALID_HEROES_BETA4);
         const room = {
           code,
           phase: 'LOBBY',
