@@ -89,9 +89,127 @@ const rateMap = new Map();
 // ==================== MURAL PÚBLICO DE BUGS, OPINIÕES & RESPOSTAS DO ADM ====================
 const REPORTS_DATA_DIR = path.join(__dirname, 'data');
 const REPORTS_FILE = path.join(REPORTS_DATA_DIR, 'bug_reports.json');
+const LEADERBOARD_FILE = path.join(REPORTS_DATA_DIR, 'leaderboard.json');
 const ADMIN_KEY = String(process.env.BRM_ADMIN_KEY || 'brmatched-adm-2026').trim();
 const VALID_REPORT_CATEGORIES = new Set(['bug', 'erro_carta', 'online', 'sugestao']);
 const VALID_REPORT_STATUSES = new Set(['novo', 'em_analise', 'em_correcao', 'corrigido']);
+
+function loadLeaderboardStore() {
+  try {
+    if (fs.existsSync(LEADERBOARD_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(LEADERBOARD_FILE, 'utf8'));
+      if (parsed && typeof parsed === 'object') {
+        return {
+          totalMatches: Number(parsed.totalMatches || 0),
+          updatedAt: parsed.updatedAt || null,
+          players: (parsed.players && typeof parsed.players === 'object') ? parsed.players : {},
+          heroes: (parsed.heroes && typeof parsed.heroes === 'object') ? parsed.heroes : {},
+        };
+      }
+    }
+  } catch (err) {
+    console.warn('[LEADERBOARD] Falha ao carregar leaderboard.json:', err.message);
+  }
+  return { totalMatches: 0, updatedAt: null, players: {}, heroes: {} };
+}
+
+let leaderboardStore = loadLeaderboardStore();
+
+function saveLeaderboardStore() {
+  try {
+    if (!fs.existsSync(REPORTS_DATA_DIR)) fs.mkdirSync(REPORTS_DATA_DIR, { recursive: true });
+    fs.writeFileSync(LEADERBOARD_FILE, JSON.stringify(leaderboardStore, null, 2), 'utf8');
+  } catch (err) {
+    console.warn('[LEADERBOARD] Falha ao salvar leaderboard.json:', err.message);
+  }
+}
+
+function recordLeaderboardMatch(room, winnerSeat) {
+  if (!room || (winnerSeat !== 1 && winnerSeat !== 2)) return;
+  const p1 = room.players?.[1];
+  const p2 = room.players?.[2];
+  if (!p1 || !p2) return;
+  const nowIso = new Date().toISOString();
+  const entries = [
+    { seat: 1, name: sanitizeName(p1.name, 'Jogador 1'), heroId: String(room.gameState?.fighter1?.id || p1.heroId || ''), won: winnerSeat === 1 },
+    { seat: 2, name: sanitizeName(p2.name, 'Jogador 2'), heroId: String(room.gameState?.fighter2?.id || p2.heroId || ''), won: winnerSeat === 2 },
+  ];
+  for (const e of entries) {
+    const key = e.name.toLowerCase();
+    if (!leaderboardStore.players[key]) {
+      leaderboardStore.players[key] = {
+        name: e.name, wins: 0, losses: 0, matches: 0, points: 0, heroes: {}, lastPlayedAt: nowIso,
+      };
+    }
+    const rec = leaderboardStore.players[key];
+    rec.name = e.name;
+    rec.matches = Number(rec.matches || 0) + 1;
+    if (e.won) rec.wins = Number(rec.wins || 0) + 1;
+    else rec.losses = Number(rec.losses || 0) + 1;
+    rec.points = rec.wins * 3 + rec.losses * 1;
+    if (e.heroId && HERO_LABELS[e.heroId]) {
+      rec.heroes = rec.heroes || {};
+      rec.heroes[e.heroId] = Number(rec.heroes[e.heroId] || 0) + 1;
+    }
+    rec.lastPlayedAt = nowIso;
+
+    if (e.heroId && HERO_LABELS[e.heroId]) {
+      if (!leaderboardStore.heroes[e.heroId]) {
+        leaderboardStore.heroes[e.heroId] = { heroId: e.heroId, name: HERO_LABELS[e.heroId], wins: 0, losses: 0, matches: 0 };
+      }
+      const hRec = leaderboardStore.heroes[e.heroId];
+      hRec.name = HERO_LABELS[e.heroId];
+      hRec.matches = Number(hRec.matches || 0) + 1;
+      if (e.won) hRec.wins = Number(hRec.wins || 0) + 1;
+      else hRec.losses = Number(hRec.losses || 0) + 1;
+    }
+  }
+  leaderboardStore.totalMatches = Number(leaderboardStore.totalMatches || 0) + 1;
+  leaderboardStore.updatedAt = nowIso;
+  saveLeaderboardStore();
+}
+
+function getLeaderboardPublicView() {
+  const topPlayers = Object.values(leaderboardStore.players || {})
+    .filter(p => p && Number(p.matches) > 0)
+    .map(p => {
+      const favEntry = Object.entries(p.heroes || {}).sort((a, b) => b[1] - a[1])[0];
+      const favoriteHeroId = favEntry ? favEntry[0] : '';
+      return {
+        name: p.name,
+        wins: Number(p.wins || 0),
+        losses: Number(p.losses || 0),
+        matches: Number(p.matches || 0),
+        winRate: p.matches > 0 ? Math.round((Number(p.wins || 0) / Number(p.matches)) * 100) : 0,
+        points: Number(p.points || 0),
+        favoriteHeroId,
+        favoriteHero: HERO_LABELS[favoriteHeroId] || '—',
+        lastPlayedAt: p.lastPlayedAt || null,
+      };
+    })
+    .sort((a, b) => (b.points - a.points) || (b.wins - a.wins) || (b.winRate - a.winRate))
+    .slice(0, 25);
+
+  const topHeroes = Object.values(leaderboardStore.heroes || {})
+    .filter(h => h && Number(h.matches) > 0)
+    .map(h => ({
+      heroId: h.heroId,
+      name: HERO_LABELS[h.heroId] || h.name || h.heroId,
+      wins: Number(h.wins || 0),
+      losses: Number(h.losses || 0),
+      matches: Number(h.matches || 0),
+      winRate: h.matches > 0 ? Math.round((Number(h.wins || 0) / Number(h.matches)) * 100) : 0,
+    }))
+    .sort((a, b) => (b.winRate - a.winRate) || (b.wins - a.wins) || (b.matches - a.matches));
+
+  return {
+    ok: true,
+    totalMatches: Number(leaderboardStore.totalMatches || 0),
+    updatedAt: leaderboardStore.updatedAt || null,
+    topPlayers,
+    topHeroes,
+  };
+}
 
 // ==================== NOTIFICAÇÕES AUTOMÁTICAS DISCORD (WEBHOOKS) ====================
 const HERO_LABELS = {
@@ -900,15 +1018,16 @@ function createOnlineServer() {
         return sendJson(req, res, 200, {
           ok: true,
           service: 'brmatched-online',
-          version: '6.0.1',
+          version: '6.0.3',
           roomsActive: rooms.size,
           publicRoomsOpen,
           connectedPlayers,
           reportsCount: reportsStore.reports.length,
+          rankedMatchesCount: leaderboardStore.totalMatches,
           heroesCount: VALID_HEROES_BETA6.size,
           mapsCount: VALID_MAPS_BETA6.size,
           protocolVersions: [4, 5, 6],
-          features: ['publicRooms', 'instantRematch', 'quickEmotes', 'afkTurnTimer', 'bugReportsBoard', 'discordWebhooks', 'beta6HoudiniGenio'],
+          features: ['publicRooms', 'instantRematch', 'quickEmotes', 'afkTurnTimer', 'bugReportsBoard', 'discordWebhooks', 'beta6HoudiniGenio', 'communityLeaderboard'],
           webhooks: {
             rooms: Boolean(getRoomsWebhookUrl()),
             bugs: Boolean(getBugsWebhookUrl()),
@@ -919,6 +1038,12 @@ function createOnlineServer() {
             beta6: { heroes: VALID_HEROES_BETA6.size, maps: VALID_MAPS_BETA6.size },
           },
         });
+      }
+
+      // ==================== PLACAR COMUNITÁRIO ONLINE 24H ====================
+      if (req.method === 'GET' && u.pathname === '/api/leaderboard') {
+        if (checkRate(req, res, 'leaderboard', 120)) return;
+        return sendJson(req, res, 200, getLeaderboardPublicView());
       }
 
       // ==================== ROTAS DO MURAL DE BUGS & OPINIÕES ====================
@@ -1426,6 +1551,7 @@ function createOnlineServer() {
             room.scoredMatchSeed = room.matchSeed;
             if (winnerSeat === 1 || winnerSeat === 2) {
               room.score[winnerSeat] = Number(room.score[winnerSeat] || 0) + 1;
+              recordLeaderboardMatch(room, winnerSeat);
               const winName = room.players[winnerSeat]?.name || `Jogador ${winnerSeat}`;
               room.chat.push({
                 id: room.chat.length + 1,
@@ -1570,6 +1696,7 @@ function createOnlineServer() {
           if (room.scoredMatchSeed !== room.matchSeed) {
             room.scoredMatchSeed = room.matchSeed;
             room.score[seat] = Number(room.score[seat] || 0) + 1;
+            recordLeaderboardMatch(room, seat);
           }
           room.chat.push({
             id: room.chat.length + 1,
