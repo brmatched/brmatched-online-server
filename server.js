@@ -598,6 +598,9 @@ function mergeGameState(room, senderSeat, incomingState, opponentOps = []) {
           next[oppKey].discard = Array.isArray(next[oppKey].discard) ? next[oppKey].discard : [];
           next[oppKey].discard.push(removed);
           next.lastServerRandomDiscard = removed;
+          if (next[oppKey]?.id === 'houdini' && removed?.name === 'And the Beautiful Bess!' && realOppDeck.length) {
+            realOppHand.push(realOppDeck.pop());
+          }
         } else if (op.type === 'putBottomDeck' && Number.isInteger(op.index) && realOppHand[op.index]) {
           // Beta 5.0 (Sun Wukong — Fiery Eyes That See): move carta escolhida da mão do oponente para o FUNDO do baralho dele
           const removed = realOppHand.splice(op.index, 1)[0];
@@ -717,9 +720,9 @@ function publicRoomView(room, seat) {
   };
 }
 
-function listPublicRooms(maxProtocol = 5) {
+function listPublicRooms(maxProtocol = 6) {
   const now = Date.now();
-  const cap = Number(maxProtocol) >= 5 ? 5 : 4;
+  const cap = Number(maxProtocol) >= 6 ? 6 : (Number(maxProtocol) >= 5 ? 5 : 4);
   const list = [];
   for (const room of rooms.values()) {
     if (!room || !room.isPublic || !room.players?.[1]) continue;
@@ -897,7 +900,7 @@ function createOnlineServer() {
         return sendJson(req, res, 200, {
           ok: true,
           service: 'brmatched-online',
-          version: '6.0.0',
+          version: '6.0.1',
           roomsActive: rooms.size,
           publicRoomsOpen,
           connectedPlayers,
