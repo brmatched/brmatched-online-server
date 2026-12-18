@@ -1646,7 +1646,7 @@ function createOnlineServer() {
 if (require.main === module) {
   const srv = createOnlineServer();
   srv.listen(PORT, HOST, () => {
-    console.log(`🌐 BRMATCHED Online Server v5.0 (retrocompatível 4.0/5.0) ativo em http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT}`);
+    console.log(`🌐 BRMATCHED Online Server v6.0.1 (retrocompatível 4.0/5.0/6.0) ativo em http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT}`);
     console.log(`   Health check: http://localhost:${PORT}/api/health`);
   });
 }
