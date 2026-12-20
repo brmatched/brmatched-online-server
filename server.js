@@ -710,6 +710,9 @@ function mergeGameState(room, senderSeat, incomingState, opponentOps = []) {
           if (!alreadyPushed && removed) {
             next[oppKey].discard.push(removed);
           }
+          if (next[oppKey]?.id === 'houdini' && removed?.name === 'And the Beautiful Bess!' && realOppDeck.length) {
+            realOppHand.push(realOppDeck.pop());
+          }
         } else if (op.type === 'discardRandom' && realOppHand.length) {
           const idx = crypto.randomInt(realOppHand.length);
           const removed = realOppHand.splice(idx, 1)[0];
@@ -1018,7 +1021,7 @@ function createOnlineServer() {
         return sendJson(req, res, 200, {
           ok: true,
           service: 'brmatched-online',
-          version: '6.0.3',
+          version: '6.0.4',
           roomsActive: rooms.size,
           publicRoomsOpen,
           connectedPlayers,
@@ -1773,7 +1776,7 @@ function createOnlineServer() {
 if (require.main === module) {
   const srv = createOnlineServer();
   srv.listen(PORT, HOST, () => {
-    console.log(`🌐 BRMATCHED Online Server v6.0.1 (retrocompatível 4.0/5.0/6.0) ativo em http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT}`);
+    console.log(`🌐 BRMATCHED Online Server v6.0.4 (retrocompatível 4.0/5.0/6.0) ativo em http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT}`);
     console.log(`   Health check: http://localhost:${PORT}/api/health`);
   });
 }
