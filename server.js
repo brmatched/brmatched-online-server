@@ -315,20 +315,25 @@ function notifyDiscordPublicRoom(room) {
   const heroName = HERO_LABELS[p1?.heroId] || p1?.heroId || 'Herói';
   const mapName = MAP_LABELS[room.mapId] || room.mapId || 'Arena';
   const timerLabel = room.turnTimerSec ? `⏱️ ${room.turnTimerSec}s por turno` : '♾️ Tempo Livre';
+  const isBo3 = room.seriesFormat === 'bo3';
+  const formatLabel = isBo3 ? '🏆 Melhor de 3 (MD3)' : '⚔️ Duelo Livre';
   void postDiscordWebhook(url, {
     username: 'BRMatched • Salas Online 24h',
     avatar_url: 'https://brmatched.github.io/images/brmatched-logo-sm.png',
     embeds: [
       {
-        title: '⚔️ Nova Sala Pública Aberta no Online 24h!',
+        title: isBo3
+          ? '🏆 Nova Sala Pública MD3 (Melhor de 3) Aberta no Online 24h!'
+          : '⚔️ Nova Sala Pública Aberta no Online 24h!',
         description:
-          `**${p1?.name || 'Um duelista'}** abriu uma sala pública e está aguardando adversário!\n` +
+          `**${p1?.name || 'Um duelista'}** abriu uma sala pública${isBo3 ? ' em formato **Melhor de 3 (MD3)**' : ''} e está aguardando adversário!\n` +
           'Abra o **BRMatched → Online 24h → Salas Públicas** para entrar em 1 clique ou digite o código abaixo.',
-        color: 0x10d876,
+        color: isBo3 ? 0xf5c542 : 0x10d876,
         fields: [
           { name: '🔑 Código da Sala', value: `\`${room.code}\``, inline: true },
           { name: '🛡️ Herói', value: heroName, inline: true },
           { name: '🗺️ Arena', value: mapName, inline: true },
+          { name: '🏆 Formato', value: formatLabel, inline: true },
           { name: '⏱️ Relógio', value: timerLabel, inline: true },
           { name: '📦 Versão', value: room.protocolVersion >= 7 ? 'Beta 7.0' : (room.protocolVersion >= 6 ? 'Beta 6.0' : (room.protocolVersion >= 5 ? 'Beta 5.0' : 'Beta 4.0')), inline: true },
         ],
@@ -852,6 +857,9 @@ function publicRoomView(room, seat) {
     yourSeat: seat,
     isSpectator: seat === 0,
     score: { 1: Number(room.score?.[1] || 0), 2: Number(room.score?.[2] || 0) },
+    seriesFormat: room.seriesFormat === 'bo3' ? 'bo3' : 'free',
+    seriesTargetWins: room.seriesFormat === 'bo3' ? 2 : 0,
+    seriesWinnerSeat: Number(room.seriesWinnerSeat || 0),
     turnTimerSec: Number(room.turnTimerSec || 0),
     turnStartedAt: room.turnStartedAt || null,
     consecutiveTimeouts: { 1: Number(room.consecutiveTimeouts?.[1] || 0), 2: Number(room.consecutiveTimeouts?.[2] || 0) },
@@ -904,6 +912,7 @@ function listPublicRooms(maxProtocol = 7) {
       spectatorsCount: specsCount,
       canJoin,
       canSpectate,
+      seriesFormat: room.seriesFormat === 'bo3' ? 'bo3' : 'free',
       turnTimerSec: Number(room.turnTimerSec || 0),
       hostConnected: room.players[1].clients.size > 0,
       createdAt: room.createdAt,
@@ -1055,7 +1064,7 @@ function createOnlineServer() {
         return sendJson(req, res, 200, {
           ok: true,
           service: 'brmatched-online',
-          version: '7.0.0',
+          version: '7.0.1',
           roomsActive: rooms.size,
           publicRoomsOpen,
           connectedPlayers,
@@ -1064,7 +1073,7 @@ function createOnlineServer() {
           heroesCount: VALID_HEROES_BETA7.size,
           mapsCount: VALID_MAPS_BETA7.size,
           protocolVersions: [4, 5, 6, 7],
-          features: ['publicRooms', 'instantRematch', 'quickEmotes', 'afkTurnTimer', 'bugReportsBoard', 'discordWebhooks', 'beta6HoudiniGenio', 'beta7TalesToAmaze', 'communityLeaderboard'],
+          features: ['publicRooms', 'instantRematch', 'quickEmotes', 'afkTurnTimer', 'bugReportsBoard', 'discordWebhooks', 'beta6HoudiniGenio', 'beta7TalesToAmaze', 'communityLeaderboard', 'bestOf3Series'],
           webhooks: {
             rooms: Boolean(getRoomsWebhookUrl()),
             bugs: Boolean(getBugsWebhookUrl()),
@@ -1270,6 +1279,7 @@ function createOnlineServer() {
         const token = randomToken();
         const name = sanitizeName(data.playerName, 'Jogador 1');
         const turnTimerSec = VALID_TURN_TIMERS.has(Number(data.turnTimerSec)) ? Number(data.turnTimerSec) : 0;
+        const seriesFormat = data.seriesFormat === 'bo3' ? 'bo3' : 'free';
         const isPublic = !!data.isPublic;
         const reqProto = Number(data.protocolVersion || 4);
         const protocolVersion = reqProto >= 7 ? 7 : (reqProto >= 6 ? 6 : (reqProto >= 5 ? 5 : 4));
@@ -1285,6 +1295,8 @@ function createOnlineServer() {
           matchSeed: crypto.randomInt(1, 2147483640),
           score: { 1: 0, 2: 0 },
           scoredMatchSeed: null,
+          seriesFormat,
+          seriesWinnerSeat: 0,
           turnTimerSec,
           turnStartedAt: null,
           consecutiveTimeouts: { 1: 0, 2: 0 },
@@ -1300,9 +1312,10 @@ function createOnlineServer() {
             id: 1,
             seat: 0,
             author: 'Sistema',
-            text: isPublic
+            text: (isPublic
               ? `🌐 Sala pública ${code} criada por ${name}! Ela já aparece na lista de Salas Públicas (e você também pode compartilhar o código).`
-              : `🔒 Sala privada ${code} criada por ${name}. Compartilhe o código com o adversário!`,
+              : `🔒 Sala privada ${code} criada por ${name}. Compartilhe o código com o adversário!`) +
+              (seriesFormat === 'bo3' ? ' 🏆 Modo Melhor de 3 (MD3): quem vencer 2 duelos conquista a série!' : ''),
             at: Date.now(),
           }],
           gameState: null,
@@ -1483,6 +1496,25 @@ function createOnlineServer() {
           if (seat !== 1) return sendJson(req, res, 403, { error: 'Apenas o criador da sala pode configurar o relógio de turno.' });
           room.turnTimerSec = Number(data.turnTimerSec);
         }
+        if (data.seriesFormat === 'free' || data.seriesFormat === 'bo3') {
+          if (seat !== 1) return sendJson(req, res, 403, { error: 'Apenas o criador da sala pode alterar o formato da série.' });
+          if (room.seriesFormat !== data.seriesFormat) {
+            room.seriesFormat = data.seriesFormat;
+            room.seriesWinnerSeat = 0;
+            if (room.seriesFormat === 'bo3' && (Number(room.score?.[1] || 0) >= 2 || Number(room.score?.[2] || 0) >= 2)) {
+              room.score = { 1: 0, 2: 0 };
+            }
+            room.chat.push({
+              id: room.chat.length + 1,
+              seat: 0,
+              author: 'Sistema',
+              text: room.seriesFormat === 'bo3'
+                ? '🏆 Formato alterado para MELHOR DE 3 (MD3)! Quem vencer 2 partidas conquista a série!'
+                : '⚔️ Formato alterado para DUELO LIVRE (partidas avulsas).',
+              at: Date.now(),
+            });
+          }
+        }
         if (typeof data.isPublic === 'boolean') {
           if (seat !== 1) return sendJson(req, res, 403, { error: 'Apenas o criador da sala pode alterar a visibilidade da sala.' });
           if (room.isPublic !== data.isPublic) {
@@ -1591,11 +1623,22 @@ function createOnlineServer() {
               room.score[winnerSeat] = Number(room.score[winnerSeat] || 0) + 1;
               recordLeaderboardMatch(room, winnerSeat);
               const winName = room.players[winnerSeat]?.name || `Jogador ${winnerSeat}`;
+              let scoreMsg = `🏆 Vitória de ${winName}! Placar da sala: ${room.score[1]} × ${room.score[2]}.`;
+              if (room.seriesFormat === 'bo3') {
+                if (room.score[winnerSeat] >= 2) {
+                  room.seriesWinnerSeat = winnerSeat;
+                  scoreMsg = `👑 CAMPEÃO DA SÉRIE MD3! ${winName} venceu a Melhor de 3 por ${room.score[1]} × ${room.score[2]}!`;
+                } else if (room.score[1] === 1 && room.score[2] === 1) {
+                  scoreMsg = `🔥 SÉRIE MD3 EMPATADA (1 × 1)! Próximo duelo é o JOGO DECISIVO!`;
+                } else {
+                  scoreMsg = `🏆 Vitória de ${winName}! Série MD3: ${room.score[1]} × ${room.score[2]} (quem vencer 2 leva!).`;
+                }
+              }
               room.chat.push({
                 id: room.chat.length + 1,
                 seat: 0,
                 author: 'Sistema',
-                text: `🏆 Vitória de ${winName}! Placar da sala: ${room.score[1]} × ${room.score[2]}.`,
+                text: scoreMsg,
                 at: Date.now(),
               });
             }
@@ -1668,6 +1711,12 @@ function createOnlineServer() {
         }
         if (room.players[1]?.rematchVote && room.players[2]?.rematchVote) {
           const bothInstant = room.players[1].rematchMode === 'instant' && room.players[2].rematchMode === 'instant';
+          const isBo3 = room.seriesFormat === 'bo3';
+          const startingNewSeries = isBo3 && Number(room.seriesWinnerSeat || 0) > 0;
+          if (startingNewSeries) {
+            room.score = { 1: 0, 2: 0 };
+            room.seriesWinnerSeat = 0;
+          }
           room.phase = 'LOBBY';
           room.gameState = null;
           room.turnStartedAt = null;
@@ -1680,13 +1729,27 @@ function createOnlineServer() {
           room.players[2].rematchVote = false;
           room.players[2].rematchMode = null;
           room.rematchInstantId = bothInstant ? Date.now() : null;
+          let rematchMsg;
+          if (startingNewSeries) {
+            rematchMsg = bothInstant
+              ? '🔄 Nova Série MD3 iniciada em 1 clique (Placar zerado: 0 × 0)! Iniciando Jogo 1/3...'
+              : '🔄 Nova Série MD3 aberta (Placar zerado: 0 × 0)! Escolham os heróis no lobby.';
+          } else if (isBo3) {
+            const gameNum = (room.score[1] || 0) + (room.score[2] || 0) + 1;
+            const label = gameNum >= 3 ? '🔥 JOGO DECISIVO (3/3)' : `⚔️ Jogo ${gameNum}/3`;
+            rematchMsg = bothInstant
+              ? `${label} da Série MD3 (${room.score[1]} × ${room.score[2]}) iniciando agora!`
+              : `${label} da Série MD3 (${room.score[1]} × ${room.score[2]})! Escolham os heróis no lobby.`;
+          } else {
+            rematchMsg = bothInstant
+              ? `⚡ Revanche em 1 clique aceita! Iniciando novo duelo com os mesmos heróis (Placar: ${room.score[1]} × ${room.score[2]})...`
+              : `🔄 Revanche aceita! Placar atual: ${room.score[1]} × ${room.score[2]}. Escolham os heróis no lobby.`;
+          }
           room.chat.push({
             id: room.chat.length + 1,
             seat: 0,
             author: 'Sistema',
-            text: bothInstant
-              ? `⚡ Revanche em 1 clique aceita! Iniciando novo duelo com os mesmos heróis (Placar: ${room.score[1]} × ${room.score[2]})...`
-              : `🔄 Revanche aceita! Placar atual: ${room.score[1]} × ${room.score[2]}. Escolham os heróis no lobby.`,
+            text: rematchMsg,
             at: Date.now(),
           });
         }
@@ -1735,12 +1798,18 @@ function createOnlineServer() {
             room.scoredMatchSeed = room.matchSeed;
             room.score[seat] = Number(room.score[seat] || 0) + 1;
             recordLeaderboardMatch(room, seat);
+            if (room.seriesFormat === 'bo3' && room.score[seat] >= 2) {
+              room.seriesWinnerSeat = seat;
+            }
           }
+          const woSuffix = (room.seriesFormat === 'bo3' && room.seriesWinnerSeat === seat)
+            ? ` 👑 ${claimantName} É CAMPEÃO DA SÉRIE MD3 (${room.score[1]} × ${room.score[2]})!`
+            : ` Placar: ${room.score[1]} × ${room.score[2]}.`;
           room.chat.push({
             id: room.chat.length + 1,
             seat: 0,
             author: 'Sistema',
-            text: `⏱️ Vitória por W.O. de ${claimantName}! ${afkName} ficou inativo (AFK) por 2 turnos seguidos. Placar: ${room.score[1]} × ${room.score[2]}.`,
+            text: `⏱️ Vitória por W.O. de ${claimantName}! ${afkName} ficou inativo (AFK) por 2 turnos seguidos.${woSuffix}`,
             at: Date.now(),
           });
         } else {
