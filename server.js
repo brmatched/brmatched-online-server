@@ -48,7 +48,10 @@ const VALID_MAPS_BETA5 = new Set([
 const VALID_MAPS_BETA6 = new Set([
   ...VALID_MAPS_BETA5, 'mina_rei_salomao'
 ]);
-const VALID_MAPS = VALID_MAPS_BETA6;
+const VALID_MAPS_BETA7 = new Set([
+  ...VALID_MAPS_BETA6, 'point_pleasant', 'mcminnville'
+]);
+const VALID_MAPS = VALID_MAPS_BETA7;
 
 const VALID_HEROES_BETA4 = new Set([
   'medusa', 'arthur', 'alice', 'sinbad', 'bigfoot', 'robinhood',
@@ -62,15 +65,21 @@ const VALID_HEROES_BETA6 = new Set([
   ...VALID_HEROES_BETA5,
   'houdini', 'genio'
 ]);
-const VALID_HEROES = VALID_HEROES_BETA6;
+const VALID_HEROES_BETA7 = new Set([
+  ...VALID_HEROES_BETA6,
+  'nikola_tesla', 'jill_trent', 'annie_christmas', 'fantomas'
+]);
+const VALID_HEROES = VALID_HEROES_BETA7;
 
 function getHeroSetForRoom(room) {
   const p = Number(room?.protocolVersion || 4);
+  if (p >= 7) return VALID_HEROES_BETA7;
   if (p >= 6) return VALID_HEROES_BETA6;
   return p >= 5 ? VALID_HEROES_BETA5 : VALID_HEROES_BETA4;
 }
 function getMapSetForRoom(room) {
   const p = Number(room?.protocolVersion || 4);
+  if (p >= 7) return VALID_MAPS_BETA7;
   if (p >= 6) return VALID_MAPS_BETA6;
   return p >= 5 ? VALID_MAPS_BETA5 : VALID_MAPS_BETA4;
 }
@@ -231,6 +240,10 @@ const HERO_LABELS = {
   yennenga: 'Yennenga',
   houdini: 'Houdini & Bess',
   genio: 'O Gênio',
+  nikola_tesla: 'Nikola Tesla',
+  jill_trent: 'Dra. Jill Trent & Daisy',
+  annie_christmas: 'Annie Christmas & Charlie',
+  fantomas: 'Fantomas',
 };
 
 const MAP_LABELS = {
@@ -243,6 +256,8 @@ const MAP_LABELS = {
   heorot: 'Heorot',
   jardins_suspensos: 'Jardins Suspensos',
   mina_rei_salomao: 'Mina do Rei Salomão',
+  point_pleasant: 'Point Pleasant',
+  mcminnville: 'McMinnville',
 };
 
 const REPORT_CATEGORY_META = {
@@ -315,7 +330,7 @@ function notifyDiscordPublicRoom(room) {
           { name: '🛡️ Herói', value: heroName, inline: true },
           { name: '🗺️ Arena', value: mapName, inline: true },
           { name: '⏱️ Relógio', value: timerLabel, inline: true },
-          { name: '📦 Versão', value: room.protocolVersion >= 6 ? 'Beta 6.0' : (room.protocolVersion >= 5 ? 'Beta 5.0' : 'Beta 4.0'), inline: true },
+          { name: '📦 Versão', value: room.protocolVersion >= 7 ? 'Beta 7.0' : (room.protocolVersion >= 6 ? 'Beta 6.0' : (room.protocolVersion >= 5 ? 'Beta 5.0' : 'Beta 4.0')), inline: true },
         ],
         footer: { text: 'BRMatched Online 24h • https://brmatched.github.io/' },
         timestamp: new Date().toISOString(),
@@ -685,7 +700,7 @@ function mergeGameState(room, senderSeat, incomingState, opponentOps = []) {
     const incomingOppHand = Array.isArray(next[oppKey].hand) ? next[oppKey].hand : [];
     const incomingOppDeck = Array.isArray(next[oppKey].deck) ? next[oppKey].deck : [];
     const hasOppHandOp = Array.isArray(opponentOps) && opponentOps.some(op => op && (op.type === 'discardIndex' || op.type === 'discardRandom' || op.type === 'draw' || op.type === 'putBottomDeck'));
-    const hasOppDeckOp = Array.isArray(opponentOps) && opponentOps.some(op => op && (op.type === 'draw' || op.type === 'discardTopDeck' || op.type === 'putBottomDeck'));
+    const hasOppDeckOp = Array.isArray(opponentOps) && opponentOps.some(op => op && (op.type === 'draw' || op.type === 'discardTopDeck' || op.type === 'putBottomDeck' || op.type === 'reorderTopDeck'));
     const oppHandMasked = incomingOppHand.some(c => c && c.hidden) || (hasOppHandOp && Array.isArray(prev[oppKey].hand) && prev[oppKey].hand.length > 0);
     const oppDeckMasked = incomingOppDeck.some(c => c && c.hidden) || (hasOppDeckOp && Array.isArray(prev[oppKey].deck) && prev[oppKey].deck.length > 0);
 
@@ -732,6 +747,25 @@ function mergeGameState(room, senderSeat, incomingState, opponentOps = []) {
           const alreadyPushed = op.cardName && next[oppKey].discard.length > 0 && next[oppKey].discard[next[oppKey].discard.length - 1]?.name === op.cardName;
           if (!alreadyPushed && removed) {
             next[oppKey].discard.push(removed);
+          }
+        } else if (op.type === 'reorderTopDeck' && realOppDeck.length) {
+          const cnt = Math.min(3, Math.max(1, Number(op.count) || 0), realOppDeck.length);
+          const pulled = [];
+          for (let i = 0; i < cnt; i++) pulled.push(realOppDeck.pop());
+          const bIdx = Number.isInteger(op.bottomOrigIdx) ? op.bottomOrigIdx : -1;
+          if (bIdx >= 0 && bIdx < pulled.length && pulled[bIdx]) {
+            realOppDeck.unshift(pulled[bIdx]);
+          }
+          const used = new Set(bIdx >= 0 ? [bIdx] : []);
+          const order = Array.isArray(op.topOrigOrder) ? op.topOrigOrder : [];
+          for (const idx of order) {
+            if (Number.isInteger(idx) && idx >= 0 && idx < pulled.length && !used.has(idx) && pulled[idx]) {
+              used.add(idx);
+              realOppDeck.push(pulled[idx]);
+            }
+          }
+          for (let i = 0; i < pulled.length; i++) {
+            if (!used.has(i) && pulled[i]) realOppDeck.push(pulled[i]);
           }
         }
       }
@@ -841,9 +875,9 @@ function publicRoomView(room, seat) {
   };
 }
 
-function listPublicRooms(maxProtocol = 6) {
+function listPublicRooms(maxProtocol = 7) {
   const now = Date.now();
-  const cap = Number(maxProtocol) >= 6 ? 6 : (Number(maxProtocol) >= 5 ? 5 : 4);
+  const cap = Number(maxProtocol) >= 7 ? 7 : (Number(maxProtocol) >= 6 ? 6 : (Number(maxProtocol) >= 5 ? 5 : 4));
   const list = [];
   for (const room of rooms.values()) {
     if (!room || !room.isPublic || !room.players?.[1]) continue;
@@ -948,7 +982,7 @@ function serveStatic(req, res, u) {
         version: '5.0.0',
         mode: 'api',
         roomsActive: rooms.size,
-        protocolVersions: [4, 5, 6],
+        protocolVersions: [4, 5, 6, 7],
         health: '/api/health',
       });
     }
@@ -1021,16 +1055,16 @@ function createOnlineServer() {
         return sendJson(req, res, 200, {
           ok: true,
           service: 'brmatched-online',
-          version: '6.0.4',
+          version: '7.0.0',
           roomsActive: rooms.size,
           publicRoomsOpen,
           connectedPlayers,
           reportsCount: reportsStore.reports.length,
           rankedMatchesCount: leaderboardStore.totalMatches,
-          heroesCount: VALID_HEROES_BETA6.size,
-          mapsCount: VALID_MAPS_BETA6.size,
-          protocolVersions: [4, 5, 6],
-          features: ['publicRooms', 'instantRematch', 'quickEmotes', 'afkTurnTimer', 'bugReportsBoard', 'discordWebhooks', 'beta6HoudiniGenio', 'communityLeaderboard'],
+          heroesCount: VALID_HEROES_BETA7.size,
+          mapsCount: VALID_MAPS_BETA7.size,
+          protocolVersions: [4, 5, 6, 7],
+          features: ['publicRooms', 'instantRematch', 'quickEmotes', 'afkTurnTimer', 'bugReportsBoard', 'discordWebhooks', 'beta6HoudiniGenio', 'beta7TalesToAmaze', 'communityLeaderboard'],
           webhooks: {
             rooms: Boolean(getRoomsWebhookUrl()),
             bugs: Boolean(getBugsWebhookUrl()),
@@ -1039,6 +1073,7 @@ function createOnlineServer() {
             beta4: { heroes: VALID_HEROES_BETA4.size, maps: VALID_MAPS_BETA4.size },
             beta5: { heroes: VALID_HEROES_BETA5.size, maps: VALID_MAPS_BETA5.size },
             beta6: { heroes: VALID_HEROES_BETA6.size, maps: VALID_MAPS_BETA6.size },
+            beta7: { heroes: VALID_HEROES_BETA7.size, maps: VALID_MAPS_BETA7.size },
           },
         });
       }
@@ -1218,7 +1253,7 @@ function createOnlineServer() {
       if (req.method === 'GET' && u.pathname === '/api/rooms/public') {
         if (checkRate(req, res, 'public_list', 120)) return;
         const maxProtoParam = u.searchParams.get('protocol');
-        const maxProto = maxProtoParam ? Number(maxProtoParam) : 6;
+        const maxProto = maxProtoParam ? Number(maxProtoParam) : 7;
         return sendJson(req, res, 200, {
           ok: true,
           serverNow: Date.now(),
@@ -1237,9 +1272,9 @@ function createOnlineServer() {
         const turnTimerSec = VALID_TURN_TIMERS.has(Number(data.turnTimerSec)) ? Number(data.turnTimerSec) : 0;
         const isPublic = !!data.isPublic;
         const reqProto = Number(data.protocolVersion || 4);
-        const protocolVersion = reqProto >= 6 ? 6 : (reqProto >= 5 ? 5 : 4);
-        const allowedMaps = protocolVersion >= 6 ? VALID_MAPS_BETA6 : (protocolVersion >= 5 ? VALID_MAPS_BETA5 : VALID_MAPS_BETA4);
-        const allowedHeroes = protocolVersion >= 6 ? VALID_HEROES_BETA6 : (protocolVersion >= 5 ? VALID_HEROES_BETA5 : VALID_HEROES_BETA4);
+        const protocolVersion = reqProto >= 7 ? 7 : (reqProto >= 6 ? 6 : (reqProto >= 5 ? 5 : 4));
+        const allowedMaps = getMapSetForRoom({ protocolVersion });
+        const allowedHeroes = getHeroSetForRoom({ protocolVersion });
         const room = {
           code,
           phase: 'LOBBY',
