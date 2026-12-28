@@ -51,7 +51,10 @@ const VALID_MAPS_BETA6 = new Set([
 const VALID_MAPS_BETA7 = new Set([
   ...VALID_MAPS_BETA6, 'point_pleasant', 'mcminnville'
 ]);
-const VALID_MAPS = VALID_MAPS_BETA7;
+const VALID_MAPS_BETA8 = new Set([
+  ...VALID_MAPS_BETA7, 'castelo_azuchi'
+]);
+const VALID_MAPS = VALID_MAPS_BETA8;
 
 const VALID_HEROES_BETA4 = new Set([
   'medusa', 'arthur', 'alice', 'sinbad', 'bigfoot', 'robinhood',
@@ -69,16 +72,22 @@ const VALID_HEROES_BETA7 = new Set([
   ...VALID_HEROES_BETA6,
   'nikola_tesla', 'jill_trent', 'annie_christmas', 'fantomas'
 ]);
-const VALID_HEROES = VALID_HEROES_BETA7;
+const VALID_HEROES_BETA8 = new Set([
+  ...VALID_HEROES_BETA7,
+  'oda_nobunaga', 'tomoe_gozen'
+]);
+const VALID_HEROES = VALID_HEROES_BETA8;
 
 function getHeroSetForRoom(room) {
   const p = Number(room?.protocolVersion || 4);
+  if (p >= 8) return VALID_HEROES_BETA8;
   if (p >= 7) return VALID_HEROES_BETA7;
   if (p >= 6) return VALID_HEROES_BETA6;
   return p >= 5 ? VALID_HEROES_BETA5 : VALID_HEROES_BETA4;
 }
 function getMapSetForRoom(room) {
   const p = Number(room?.protocolVersion || 4);
+  if (p >= 8) return VALID_MAPS_BETA8;
   if (p >= 7) return VALID_MAPS_BETA7;
   if (p >= 6) return VALID_MAPS_BETA6;
   return p >= 5 ? VALID_MAPS_BETA5 : VALID_MAPS_BETA4;
@@ -244,6 +253,8 @@ const HERO_LABELS = {
   jill_trent: 'Dra. Jill Trent & Daisy',
   annie_christmas: 'Annie Christmas & Charlie',
   fantomas: 'Fantomas',
+  oda_nobunaga: 'Oda Nobunaga & Guarda de Honra',
+  tomoe_gozen: 'Tomoe Gozen',
 };
 
 const MAP_LABELS = {
@@ -258,6 +269,7 @@ const MAP_LABELS = {
   mina_rei_salomao: 'Mina do Rei Salomão',
   point_pleasant: 'Point Pleasant',
   mcminnville: 'McMinnville',
+  castelo_azuchi: 'Castelo de Azuchi',
 };
 
 const REPORT_CATEGORY_META = {
@@ -335,7 +347,7 @@ function notifyDiscordPublicRoom(room) {
           { name: '🗺️ Arena', value: mapName, inline: true },
           { name: '🏆 Formato', value: formatLabel, inline: true },
           { name: '⏱️ Relógio', value: timerLabel, inline: true },
-          { name: '📦 Versão', value: room.protocolVersion >= 7 ? 'Beta 7.0' : (room.protocolVersion >= 6 ? 'Beta 6.0' : (room.protocolVersion >= 5 ? 'Beta 5.0' : 'Beta 4.0')), inline: true },
+          { name: '📦 Versão', value: room.protocolVersion >= 8 ? 'Beta 8.0' : (room.protocolVersion >= 7 ? 'Beta 7.0' : (room.protocolVersion >= 6 ? 'Beta 6.0' : (room.protocolVersion >= 5 ? 'Beta 5.0' : 'Beta 4.0'))), inline: true },
         ],
         footer: { text: 'BRMatched Online 24h • https://brmatched.github.io/' },
         timestamp: new Date().toISOString(),
@@ -678,7 +690,7 @@ function buildStateForSeat(room, seat) {
           }
         }
       };
-      if (st.pendingAttackCard && !st.pendingAttackCard.isBonusAttack) {
+      if (st.pendingAttackCard && !st.pendingAttackCard.isBonusAttack && !st.pendingAttackCard.faceUpAttack) {
         hideFromDiscard(st.pendingAttackCard);
         st.pendingAttackCard = { hidden: true, name: 'Carta Oculta', type: 'HIDDEN', val: 0, boost: 0 };
       }
@@ -883,9 +895,9 @@ function publicRoomView(room, seat) {
   };
 }
 
-function listPublicRooms(maxProtocol = 7) {
+function listPublicRooms(maxProtocol = 8) {
   const now = Date.now();
-  const cap = Number(maxProtocol) >= 7 ? 7 : (Number(maxProtocol) >= 6 ? 6 : (Number(maxProtocol) >= 5 ? 5 : 4));
+  const cap = Number(maxProtocol) >= 8 ? 8 : (Number(maxProtocol) >= 7 ? 7 : (Number(maxProtocol) >= 6 ? 6 : (Number(maxProtocol) >= 5 ? 5 : 4)));
   const list = [];
   for (const room of rooms.values()) {
     if (!room || !room.isPublic || !room.players?.[1]) continue;
@@ -1064,16 +1076,16 @@ function createOnlineServer() {
         return sendJson(req, res, 200, {
           ok: true,
           service: 'brmatched-online',
-          version: '7.0.1',
+          version: '8.0.0',
           roomsActive: rooms.size,
           publicRoomsOpen,
           connectedPlayers,
           reportsCount: reportsStore.reports.length,
           rankedMatchesCount: leaderboardStore.totalMatches,
-          heroesCount: VALID_HEROES_BETA7.size,
-          mapsCount: VALID_MAPS_BETA7.size,
-          protocolVersions: [4, 5, 6, 7],
-          features: ['publicRooms', 'instantRematch', 'quickEmotes', 'afkTurnTimer', 'bugReportsBoard', 'discordWebhooks', 'beta6HoudiniGenio', 'beta7TalesToAmaze', 'communityLeaderboard', 'bestOf3Series'],
+          heroesCount: VALID_HEROES_BETA8.size,
+          mapsCount: VALID_MAPS_BETA8.size,
+          protocolVersions: [4, 5, 6, 7, 8],
+          features: ['publicRooms', 'instantRematch', 'quickEmotes', 'afkTurnTimer', 'bugReportsBoard', 'discordWebhooks', 'beta6HoudiniGenio', 'beta7TalesToAmaze', 'beta8TokyoOrigin', 'communityLeaderboard', 'bestOf3Series'],
           webhooks: {
             rooms: Boolean(getRoomsWebhookUrl()),
             bugs: Boolean(getBugsWebhookUrl()),
@@ -1083,6 +1095,7 @@ function createOnlineServer() {
             beta5: { heroes: VALID_HEROES_BETA5.size, maps: VALID_MAPS_BETA5.size },
             beta6: { heroes: VALID_HEROES_BETA6.size, maps: VALID_MAPS_BETA6.size },
             beta7: { heroes: VALID_HEROES_BETA7.size, maps: VALID_MAPS_BETA7.size },
+            beta8: { heroes: VALID_HEROES_BETA8.size, maps: VALID_MAPS_BETA8.size },
           },
         });
       }
@@ -1282,7 +1295,7 @@ function createOnlineServer() {
         const seriesFormat = data.seriesFormat === 'bo3' ? 'bo3' : 'free';
         const isPublic = !!data.isPublic;
         const reqProto = Number(data.protocolVersion || 4);
-        const protocolVersion = reqProto >= 7 ? 7 : (reqProto >= 6 ? 6 : (reqProto >= 5 ? 5 : 4));
+        const protocolVersion = reqProto >= 8 ? 8 : (reqProto >= 7 ? 7 : (reqProto >= 6 ? 6 : (reqProto >= 5 ? 5 : 4)));
         const allowedMaps = getMapSetForRoom({ protocolVersion });
         const allowedHeroes = getHeroSetForRoom({ protocolVersion });
         const room = {
