@@ -328,7 +328,8 @@ function notifyDiscordPublicRoom(room) {
   const mapName = MAP_LABELS[room.mapId] || room.mapId || 'Arena';
   const timerLabel = room.turnTimerSec ? `⏱️ ${room.turnTimerSec}s por turno` : '♾️ Tempo Livre';
   const isBo3 = room.seriesFormat === 'bo3';
-  const formatLabel = isBo3 ? '🏆 Melhor de 3 (MD3)' : '⚔️ Duelo Livre';
+  const isBanMode = room.banMode === 'ban';
+  const formatLabel = (isBo3 ? '🏆 Melhor de 3 (MD3)' : '⚔️ Duelo Livre') + (isBanMode ? ' · 🚫 Modo Ban (3/jog.)' : '');
   void postDiscordWebhook(url, {
     username: 'BRMatched • Salas Online 24h',
     avatar_url: 'https://brmatched.github.io/images/brmatched-logo-sm.png',
@@ -872,6 +873,20 @@ function publicRoomView(room, seat) {
     seriesFormat: room.seriesFormat === 'bo3' ? 'bo3' : 'free',
     seriesTargetWins: room.seriesFormat === 'bo3' ? 2 : 0,
     seriesWinnerSeat: Number(room.seriesWinnerSeat || 0),
+    banMode: room.banMode === 'ban' ? 'ban' : 'free',
+    maxBansPerPlayer: 3,
+    bans: {
+      1: Array.isArray(room.bans?.[1]) ? [...room.bans[1]] : [],
+      2: Array.isArray(room.bans?.[2]) ? [...room.bans[2]] : [],
+    },
+    banConfirmed: {
+      1: !!room.banConfirmed?.[1],
+      2: !!room.banConfirmed?.[2],
+    },
+    bannedHeroes: room.banMode === 'ban'
+      ? [...new Set([...(room.bans?.[1] || []), ...(room.bans?.[2] || [])])]
+      : [],
+    bansComplete: room.banMode !== 'ban' || (!!room.banConfirmed?.[1] && !!room.banConfirmed?.[2]),
     turnTimerSec: Number(room.turnTimerSec || 0),
     turnStartedAt: room.turnStartedAt || null,
     consecutiveTimeouts: { 1: Number(room.consecutiveTimeouts?.[1] || 0), 2: Number(room.consecutiveTimeouts?.[2] || 0) },
@@ -925,6 +940,7 @@ function listPublicRooms(maxProtocol = 8) {
       canJoin,
       canSpectate,
       seriesFormat: room.seriesFormat === 'bo3' ? 'bo3' : 'free',
+      banMode: room.banMode === 'ban' ? 'ban' : 'free',
       turnTimerSec: Number(room.turnTimerSec || 0),
       hostConnected: room.players[1].clients.size > 0,
       createdAt: room.createdAt,
@@ -1293,6 +1309,7 @@ function createOnlineServer() {
         const name = sanitizeName(data.playerName, 'Jogador 1');
         const turnTimerSec = VALID_TURN_TIMERS.has(Number(data.turnTimerSec)) ? Number(data.turnTimerSec) : 0;
         const seriesFormat = data.seriesFormat === 'bo3' ? 'bo3' : 'free';
+        const banMode = data.banMode === 'ban' ? 'ban' : 'free';
         const isPublic = !!data.isPublic;
         const reqProto = Number(data.protocolVersion || 4);
         const protocolVersion = reqProto >= 8 ? 8 : (reqProto >= 7 ? 7 : (reqProto >= 6 ? 6 : (reqProto >= 5 ? 5 : 4)));
@@ -1310,6 +1327,9 @@ function createOnlineServer() {
           scoredMatchSeed: null,
           seriesFormat,
           seriesWinnerSeat: 0,
+          banMode,
+          bans: { 1: [], 2: [] },
+          banConfirmed: { 1: false, 2: false },
           turnTimerSec,
           turnStartedAt: null,
           consecutiveTimeouts: { 1: 0, 2: 0 },
@@ -1328,7 +1348,8 @@ function createOnlineServer() {
             text: (isPublic
               ? `🌐 Sala pública ${code} criada por ${name}! Ela já aparece na lista de Salas Públicas (e você também pode compartilhar o código).`
               : `🔒 Sala privada ${code} criada por ${name}. Compartilhe o código com o adversário!`) +
-              (seriesFormat === 'bo3' ? ' 🏆 Modo Melhor de 3 (MD3): quem vencer 2 duelos conquista a série!' : ''),
+              (seriesFormat === 'bo3' ? ' 🏆 Modo Melhor de 3 (MD3): quem vencer 2 duelos conquista a série!' : '') +
+              (banMode === 'ban' ? ' 🚫 Modo Ban ativo: cada jogador pode banir até 3 heróis antes da escolha!' : ''),
             at: Date.now(),
           }],
           gameState: null,
@@ -1494,10 +1515,103 @@ function createOnlineServer() {
         }
         const roomHeroes = getHeroSetForRoom(room);
         const roomMaps = getMapSetForRoom(room);
+        if (!room.bans) room.bans = { 1: [], 2: [] };
+        if (!room.banConfirmed) room.banConfirmed = { 1: false, 2: false };
+        const getBannedSet = () => room.banMode === 'ban'
+          ? new Set([...(room.bans[1] || []), ...(room.bans[2] || [])])
+          : new Set();
+        const reassignBannedSelections = () => {
+          const banned = getBannedSet();
+          const available = [...roomHeroes].filter(id => !banned.has(id));
+          [1, 2].forEach(s => {
+            const p = room.players[s];
+            if (p && p.heroId !== 'random' && banned.has(p.heroId)) {
+              p.heroId = available[s === 2 && available.length > 1 ? 1 : 0] || available[0] || 'sherlock';
+              p.ready = false;
+            }
+          });
+        };
         if (typeof data.playerName === 'string' && data.playerName.trim()) {
           player.name = sanitizeName(data.playerName, player.name);
         }
+        if (data.banMode === 'free' || data.banMode === 'ban') {
+          if (seat !== 1) return sendJson(req, res, 403, { error: 'Apenas o criador da sala pode alterar o Modo Ban/Livre.' });
+          if (room.banMode !== data.banMode) {
+            room.banMode = data.banMode;
+            room.bans = { 1: [], 2: [] };
+            room.banConfirmed = { 1: false, 2: false };
+            if (room.players[1]) room.players[1].ready = false;
+            if (room.players[2]) room.players[2].ready = false;
+            room.chat.push({
+              id: room.chat.length + 1,
+              seat: 0,
+              author: 'Sistema',
+              text: room.banMode === 'ban'
+                ? '🚫 Modo alterado para MODO BAN! Cada jogador pode banir até 3 heróis antes de escolher o seu.'
+                : '⚔️ Modo alterado para MODO LIVRE! Todos os heróis estão liberados para escolha.',
+              at: Date.now(),
+            });
+          }
+        }
+        if (data.toggleBanHeroId && roomHeroes.has(data.toggleBanHeroId)) {
+          if (room.banMode !== 'ban') {
+            return sendJson(req, res, 409, { error: 'Esta sala está no Modo Livre (banimentos desativados).' });
+          }
+          if (room.banConfirmed[seat]) {
+            return sendJson(req, res, 409, { error: 'Seus banimentos já foram confirmados nesta seleção.' });
+          }
+          const myBans = room.bans[seat] || (room.bans[seat] = []);
+          const otherSeat = seat === 1 ? 2 : 1;
+          const otherBans = room.bans[otherSeat] || [];
+          const existingIdx = myBans.indexOf(data.toggleBanHeroId);
+          if (existingIdx >= 0) {
+            myBans.splice(existingIdx, 1);
+          } else {
+            if (otherBans.includes(data.toggleBanHeroId)) {
+              return sendJson(req, res, 409, { error: 'Esse herói já foi banido pelo adversário.' });
+            }
+            if (myBans.length >= 3) {
+              return sendJson(req, res, 409, { error: 'Você já atingiu o limite de 3 heróis banidos.' });
+            }
+            myBans.push(data.toggleBanHeroId);
+            reassignBannedSelections();
+          }
+        }
+        if (typeof data.confirmBans === 'boolean' && room.banMode === 'ban') {
+          if (data.confirmBans) {
+            room.banConfirmed[seat] = true;
+            reassignBannedSelections();
+            const listTxt = (room.bans[seat] || []).map(id => HERO_LABELS[id] || id).join(', ');
+            room.chat.push({
+              id: room.chat.length + 1,
+              seat: 0,
+              author: 'Sistema',
+              text: listTxt
+                ? `🚫 ${player.name} confirmou seus banimentos (${room.bans[seat].length}/3): ${listTxt}.`
+                : `✅ ${player.name} confirmou sem banir nenhum herói (0/3).`,
+              at: Date.now(),
+            });
+            if (room.banConfirmed[1] && room.banConfirmed[2]) {
+              const allB = [...getBannedSet()].map(id => HERO_LABELS[id] || id).join(', ');
+              room.chat.push({
+                id: room.chat.length + 1,
+                seat: 0,
+                author: 'Sistema',
+                text: allB
+                  ? `⚔️ Fase de Banimentos concluída! Bloqueados para ambos: ${allB}. Agora escolham seus heróis!`
+                  : '⚔️ Fase de Banimentos concluída sem heróis bloqueados! Escolham seus heróis!',
+                at: Date.now(),
+              });
+            }
+          } else {
+            room.banConfirmed[seat] = false;
+            player.ready = false;
+          }
+        }
         if (data.heroId && (roomHeroes.has(data.heroId) || data.heroId === 'random')) {
+          if (data.heroId !== 'random' && getBannedSet().has(data.heroId)) {
+            return sendJson(req, res, 409, { error: `${HERO_LABELS[data.heroId] || data.heroId} está banido nesta seleção!` });
+          }
           player.heroId = data.heroId;
           player.ready = false;
         }
@@ -1544,29 +1658,43 @@ function createOnlineServer() {
           }
         }
         if (typeof data.ready === 'boolean') {
+          if (data.ready && room.banMode === 'ban') {
+            if (!room.banConfirmed?.[1] || !room.banConfirmed?.[2]) {
+              return sendJson(req, res, 409, { error: 'Os dois jogadores precisam confirmar os banimentos antes de ficar PRONTO.' });
+            }
+            if (player.heroId !== 'random' && getBannedSet().has(player.heroId)) {
+              return sendJson(req, res, 409, { error: 'Seu herói atual foi banido! Escolha outro herói antes de confirmar.' });
+            }
+          }
           player.ready = data.ready;
         }
         if (data.type === 'start') {
           if (seat !== 1) return sendJson(req, res, 403, { error: 'Apenas o criador da sala inicia a partida.' });
           if (!room.players[2]) return sendJson(req, res, 409, { error: 'Aguarde o Jogador 2 entrar na sala.' });
+          if (room.banMode === 'ban' && (!room.banConfirmed?.[1] || !room.banConfirmed?.[2])) {
+            return sendJson(req, res, 409, { error: 'Conclua os banimentos dos dois jogadores antes de iniciar.' });
+          }
           if (!room.players[1].ready || !room.players[2].ready) {
             return sendJson(req, res, 409, { error: 'Ambos os jogadores precisam marcar PRONTO antes de iniciar.' });
           }
-          // Resolve seleções aleatórias (random) de mapa e heróis respeitando protocolVersion da sala (4 ou 5)
+          const bannedNow = getBannedSet();
+          const eligibleHeroes = new Set([...roomHeroes].filter(id => !bannedNow.has(id)));
+          const heroPool = eligibleHeroes.size >= 2 ? eligibleHeroes : roomHeroes;
+          // Resolve seleções aleatórias (random) de mapa e heróis respeitando protocolVersion e banimentos da sala
           if (data.resolvedMapId && roomMaps.has(data.resolvedMapId)) {
             room.mapId = data.resolvedMapId;
           } else if (room.mapId === 'random' || !roomMaps.has(room.mapId)) {
             room.mapId = pickRandomFromSet(roomMaps);
           }
           if (data.resolvedHeroes && typeof data.resolvedHeroes === 'object') {
-            if (roomHeroes.has(data.resolvedHeroes[1])) room.players[1].heroId = data.resolvedHeroes[1];
-            if (roomHeroes.has(data.resolvedHeroes[2])) room.players[2].heroId = data.resolvedHeroes[2];
+            if (heroPool.has(data.resolvedHeroes[1])) room.players[1].heroId = data.resolvedHeroes[1];
+            if (heroPool.has(data.resolvedHeroes[2])) room.players[2].heroId = data.resolvedHeroes[2];
           }
-          if (room.players[1].heroId === 'random' || !roomHeroes.has(room.players[1].heroId)) {
-            room.players[1].heroId = pickRandomFromSet(roomHeroes, room.players[2].heroId !== 'random' ? room.players[2].heroId : null);
+          if (room.players[1].heroId === 'random' || !heroPool.has(room.players[1].heroId)) {
+            room.players[1].heroId = pickRandomFromSet(heroPool, room.players[2].heroId !== 'random' ? room.players[2].heroId : null);
           }
-          if (room.players[2].heroId === 'random' || !roomHeroes.has(room.players[2].heroId)) {
-            room.players[2].heroId = pickRandomFromSet(roomHeroes, room.players[1].heroId);
+          if (room.players[2].heroId === 'random' || !heroPool.has(room.players[2].heroId)) {
+            room.players[2].heroId = pickRandomFromSet(heroPool, room.players[1].heroId);
           }
           room.phase = 'PLAYING';
           room.revision = 1;
@@ -1735,6 +1863,10 @@ function createOnlineServer() {
           room.turnStartedAt = null;
           room.consecutiveTimeouts = { 1: 0, 2: 0 };
           room.revision += 1;
+          if (!bothInstant) {
+            room.bans = { 1: [], 2: [] };
+            room.banConfirmed = { 1: false, 2: false };
+          }
           room.players[1].ready = bothInstant;
           room.players[2].ready = bothInstant;
           room.players[1].rematchVote = false;
