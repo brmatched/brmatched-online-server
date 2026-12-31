@@ -378,7 +378,7 @@ function notifyDiscordPublicRoom(room) {
           { name: '🗺️ Arena', value: mapName, inline: true },
           { name: '🏆 Formato', value: formatLabel, inline: true },
           { name: '⏱️ Relógio', value: timerLabel, inline: true },
-          { name: '📦 Versão', value: room.protocolVersion >= 8 ? 'Beta 8.0' : (room.protocolVersion >= 7 ? 'Beta 7.0' : (room.protocolVersion >= 6 ? 'Beta 6.0' : (room.protocolVersion >= 5 ? 'Beta 5.0' : 'Beta 4.0'))), inline: true },
+          { name: '📦 Versão', value: room.protocolVersion >= 10 ? 'Beta 10.0' : (room.protocolVersion >= 9 ? 'Beta 9.0' : (room.protocolVersion >= 8 ? 'Beta 8.0' : (room.protocolVersion >= 7 ? 'Beta 7.0' : (room.protocolVersion >= 6 ? 'Beta 6.0' : (room.protocolVersion >= 5 ? 'Beta 5.0' : 'Beta 4.0'))))), inline: true },
         ],
         footer: { text: 'BRMatched Online 24h • https://brmatched.github.io/' },
         timestamp: new Date().toISOString(),
@@ -1144,16 +1144,16 @@ function createOnlineServer() {
         return sendJson(req, res, 200, {
           ok: true,
           service: 'brmatched-online',
-          version: '8.0.0',
+          version: '9.0.0',
           roomsActive: rooms.size,
           publicRoomsOpen,
           connectedPlayers,
           reportsCount: reportsStore.reports.length,
           rankedMatchesCount: leaderboardStore.totalMatches,
-          heroesCount: VALID_HEROES_BETA8.size,
-          mapsCount: VALID_MAPS_BETA8.size,
+          heroesCount: VALID_HEROES_BETA9.size,
+          mapsCount: VALID_MAPS_BETA9.size,
           protocolVersions: [4, 5, 6, 7, 8, 9, 10],
-          features: ['publicRooms', 'instantRematch', 'quickEmotes', 'afkTurnTimer', 'bugReportsBoard', 'discordWebhooks', 'beta6HoudiniGenio', 'beta7TalesToAmaze', 'beta8TokyoOrigin', 'communityLeaderboard', 'bestOf3Series'],
+          features: ['publicRooms', 'instantRematch', 'quickEmotes', 'afkTurnTimer', 'bugReportsBoard', 'discordWebhooks', 'beta6HoudiniGenio', 'beta7TalesToAmaze', 'beta8TokyoOrigin', 'beta9Primal', 'banMode', 'autoReconnect', 'communityLeaderboard', 'bestOf3Series'],
           webhooks: {
             rooms: Boolean(getRoomsWebhookUrl()),
             bugs: Boolean(getBugsWebhookUrl()),
@@ -1164,6 +1164,7 @@ function createOnlineServer() {
             beta6: { heroes: VALID_HEROES_BETA6.size, maps: VALID_MAPS_BETA6.size },
             beta7: { heroes: VALID_HEROES_BETA7.size, maps: VALID_MAPS_BETA7.size },
             beta8: { heroes: VALID_HEROES_BETA8.size, maps: VALID_MAPS_BETA8.size },
+            beta9: { heroes: VALID_HEROES_BETA9.size, maps: VALID_MAPS_BETA9.size },
           },
         });
       }
