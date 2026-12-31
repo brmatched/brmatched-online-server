@@ -54,7 +54,13 @@ const VALID_MAPS_BETA7 = new Set([
 const VALID_MAPS_BETA8 = new Set([
   ...VALID_MAPS_BETA7, 'castelo_azuchi'
 ]);
-const VALID_MAPS = VALID_MAPS_BETA8;
+const VALID_MAPS_BETA9 = new Set([
+  ...VALID_MAPS_BETA8, 'recinto_trex', 'recinto_raptores', 'vale_primitivo'
+]);
+const VALID_MAPS_BETA10 = new Set([
+  ...VALID_MAPS_BETA9, 'teatro_globe'
+]);
+const VALID_MAPS = VALID_MAPS_BETA10;
 
 const VALID_HEROES_BETA4 = new Set([
   'medusa', 'arthur', 'alice', 'sinbad', 'bigfoot', 'robinhood',
@@ -76,10 +82,20 @@ const VALID_HEROES_BETA8 = new Set([
   ...VALID_HEROES_BETA7,
   'oda_nobunaga', 'tomoe_gozen'
 ]);
-const VALID_HEROES = VALID_HEROES_BETA8;
+const VALID_HEROES_BETA9 = new Set([
+  ...VALID_HEROES_BETA8,
+  't_rex', 'raptors', 'chefe_neandertal', 'mulher_lagarto'
+]);
+const VALID_HEROES_BETA10 = new Set([
+  ...VALID_HEROES_BETA9,
+  'shakespeare', 'hamlet', 'titania', 'irmas_perdidas'
+]);
+const VALID_HEROES = VALID_HEROES_BETA10;
 
 function getHeroSetForRoom(room) {
   const p = Number(room?.protocolVersion || 4);
+  if (p >= 10) return VALID_HEROES_BETA10;
+  if (p >= 9) return VALID_HEROES_BETA9;
   if (p >= 8) return VALID_HEROES_BETA8;
   if (p >= 7) return VALID_HEROES_BETA7;
   if (p >= 6) return VALID_HEROES_BETA6;
@@ -87,6 +103,8 @@ function getHeroSetForRoom(room) {
 }
 function getMapSetForRoom(room) {
   const p = Number(room?.protocolVersion || 4);
+  if (p >= 10) return VALID_MAPS_BETA10;
+  if (p >= 9) return VALID_MAPS_BETA9;
   if (p >= 8) return VALID_MAPS_BETA8;
   if (p >= 7) return VALID_MAPS_BETA7;
   if (p >= 6) return VALID_MAPS_BETA6;
@@ -255,6 +273,14 @@ const HERO_LABELS = {
   fantomas: 'Fantomas',
   oda_nobunaga: 'Oda Nobunaga & Guarda de Honra',
   tomoe_gozen: 'Tomoe Gozen',
+  t_rex: 'T-Rex',
+  raptors: 'Raptors',
+  chefe_neandertal: 'Chefe Neandertal',
+  mulher_lagarto: 'Mulher-Lagarto',
+  shakespeare: 'Shakespeare',
+  hamlet: 'Hamlet',
+  titania: 'Titânia',
+  irmas_perdidas: 'As Irmãs Perdidas',
 };
 
 const MAP_LABELS = {
@@ -270,6 +296,10 @@ const MAP_LABELS = {
   point_pleasant: 'Point Pleasant',
   mcminnville: 'McMinnville',
   castelo_azuchi: 'Castelo de Azuchi',
+  recinto_trex: 'Recinto do T-Rex',
+  recinto_raptores: 'Recinto dos Raptores',
+  vale_primitivo: 'Vale Primitivo',
+  teatro_globe: 'Teatro Globe',
 };
 
 const REPORT_CATEGORY_META = {
@@ -676,14 +706,26 @@ function buildStateForSeat(room, seat) {
       st.fighter1 = maskFighterPrivate(st.fighter1, revealForSeat);
     }
   }
-  // Carta de ataque comprometida oculta para o defensor (e espectadores) enquanto escolhe defesa
-  if (st.interactionState === 'DEFEND_SELECT_CARD') {
+  // Carta de ataque comprometida oculta para o defensor (e espectadores) enquanto escolhe defesa (ou Encanto do Ciúme da Titânia)
+  if (st.interactionState === 'DEFEND_SELECT_CARD' || (st.interactionState === 'ONLINE_DEFENDER_COMBAT_CHOICE' && st.pendingOnlineEffect?.type === 'B10_GLAMOUR_JEALOUSY')) {
     const attackerSeat = st.activePlayer === 1 ? 1 : 2;
     const attackerKey = attackerSeat === 1 ? 'fighter1' : 'fighter2';
     if (seat !== attackerSeat) {
+      // Anti-vazamento: remove de log/histórico/banner qualquer menção ao nome da carta oculta (ataque/reforço secreto)
+      const secretNames = [st.pendingAttackCard, st.pendingArthurBoostCard]
+        .filter(c => c && !c.hidden && !c.isBonusAttack && !c.faceUpAttack)
+        .flatMap(c => [c.name, c.titlePt]).filter(n => typeof n === 'string' && n.length >= 3);
+      if (secretNames.length) {
+        const leaks = (txt) => typeof txt === 'string' && secretNames.some(n => txt.includes(n));
+        if (Array.isArray(st.battleHistory)) st.battleHistory = st.battleHistory.filter(e => !leaks(e && e.text));
+        if (leaks(st.bannerText)) st.bannerText = '';
+        if (st.mvpStats && st.mvpStats.bestHit && leaks(st.mvpStats.bestHit.card)) st.mvpStats.bestHit = Object.assign({}, st.mvpStats.bestHit, { card: '' });
+      }
       const atkDiscard = Array.isArray(st[attackerKey]?.discard) ? st[attackerKey].discard : null;
       const hideFromDiscard = (cardObj) => {
-        if (!atkDiscard || !cardObj?.name) return;
+        // Clientes novos (v8.0.25+) mantêm a carta FORA do descarte até a revelação: nada a esconder.
+        // Remover aqui uma cópia homônima já descartada revelaria o nome do ataque ao defensor.
+        if (!atkDiscard || !cardObj?.name || cardObj._brmHeldOutOfDiscard) return;
         for (let i = atkDiscard.length - 1; i >= 0; i--) {
           if (atkDiscard[i] && atkDiscard[i].name === cardObj.name) {
             atkDiscard.splice(i, 1);
@@ -696,7 +738,7 @@ function buildStateForSeat(room, seat) {
         st.pendingAttackCard = { hidden: true, name: 'Carta Oculta', type: 'HIDDEN', val: 0, boost: 0 };
       }
       if (st.pendingArthurBoostCard) {
-        hideFromDiscard(st.pendingArthurBoostCard);
+        // Reforço secreto do Rei Arthur nunca entra no descarte antes da revelação: apenas mascara.
         st.pendingArthurBoostCard = { hidden: true, name: 'Reforço Oculto', type: 'HIDDEN', val: 0, boost: 0 };
       }
     }
@@ -759,6 +801,16 @@ function mergeGameState(room, senderSeat, incomingState, opponentOps = []) {
           // Beta 5.0 (Sun Wukong — Fiery Eyes That See): move carta escolhida da mão do oponente para o FUNDO do baralho dele
           const removed = realOppHand.splice(op.index, 1)[0];
           if (removed) realOppDeck.unshift(removed);
+        } else if (op.type === 'shuffleToDeck' && Number.isInteger(op.index) && realOppHand[op.index]) {
+          // Beta 10.0 (Titânia — Como São Tolos os Mortais): embaralha carta escolhida da mão do oponente de volta no baralho dele
+          const removed = realOppHand.splice(op.index, 1)[0];
+          if (removed) {
+            realOppDeck.push(removed);
+            for (let i = realOppDeck.length - 1; i > 0; i--) {
+              const j = crypto.randomInt(i + 1);
+              [realOppDeck[i], realOppDeck[j]] = [realOppDeck[j], realOppDeck[i]];
+            }
+          }
         } else if (op.type === 'discardTopDeck' && realOppDeck.length) {
           const removed = realOppDeck.pop();
           next[oppKey].discard = Array.isArray(next[oppKey].discard) ? next[oppKey].discard : [];
@@ -901,7 +953,7 @@ function publicRoomView(room, seat) {
         heroId: p.heroId,
         ready: !!p.ready,
         connected: p.clients.size > 0,
-        rematchVote: !!p.rematchVote,
+        offlineSec: (p.clients.size === 0 && p.disconnectedAt) ? Math.max(0, Math.floor((Date.now() - p.disconnectedAt) / 1000)) : 0,
         rematchMode: p.rematchMode || null,
       } : null;
     }),
@@ -912,7 +964,7 @@ function publicRoomView(room, seat) {
 
 function listPublicRooms(maxProtocol = 8) {
   const now = Date.now();
-  const cap = Number(maxProtocol) >= 8 ? 8 : (Number(maxProtocol) >= 7 ? 7 : (Number(maxProtocol) >= 6 ? 6 : (Number(maxProtocol) >= 5 ? 5 : 4)));
+  const cap = Math.min(10, Math.max(4, Math.floor(Number(maxProtocol) || 8)));
   const list = [];
   for (const room of rooms.values()) {
     if (!room || !room.isPublic || !room.players?.[1]) continue;
@@ -1100,7 +1152,7 @@ function createOnlineServer() {
           rankedMatchesCount: leaderboardStore.totalMatches,
           heroesCount: VALID_HEROES_BETA8.size,
           mapsCount: VALID_MAPS_BETA8.size,
-          protocolVersions: [4, 5, 6, 7, 8],
+          protocolVersions: [4, 5, 6, 7, 8, 9, 10],
           features: ['publicRooms', 'instantRematch', 'quickEmotes', 'afkTurnTimer', 'bugReportsBoard', 'discordWebhooks', 'beta6HoudiniGenio', 'beta7TalesToAmaze', 'beta8TokyoOrigin', 'communityLeaderboard', 'bestOf3Series'],
           webhooks: {
             rooms: Boolean(getRoomsWebhookUrl()),
@@ -1312,7 +1364,7 @@ function createOnlineServer() {
         const banMode = data.banMode === 'ban' ? 'ban' : 'free';
         const isPublic = !!data.isPublic;
         const reqProto = Number(data.protocolVersion || 4);
-        const protocolVersion = reqProto >= 8 ? 8 : (reqProto >= 7 ? 7 : (reqProto >= 6 ? 6 : (reqProto >= 5 ? 5 : 4)));
+        const protocolVersion = reqProto >= 10 ? 10 : (reqProto >= 9 ? 9 : (reqProto >= 8 ? 8 : (reqProto >= 7 ? 7 : (reqProto >= 6 ? 6 : (reqProto >= 5 ? 5 : 4)))));
         const allowedMaps = getMapSetForRoom({ protocolVersion });
         const allowedHeroes = getHeroSetForRoom({ protocolVersion });
         const room = {
@@ -1477,6 +1529,7 @@ function createOnlineServer() {
         });
         res.write(': connected\n\n');
         player.clients.add(res);
+        player.disconnectedAt = 0;
         // Envia snapshot atual imediato e avisa o oponente da conexão
         sendSse(res, 'room', publicRoomView(room, seat));
         broadcastRoom(room, 'peer');
@@ -1491,6 +1544,7 @@ function createOnlineServer() {
           closed = true;
           clearInterval(ping);
           player.clients.delete(res);
+          if (player.clients.size === 0) player.disconnectedAt = Date.now();
           broadcastRoom(room, 'peer');
         };
         req.on('close', onClose);
@@ -1919,10 +1973,13 @@ function createOnlineServer() {
           return sendJson(req, res, 409, { error: 'É a sua própria vez de agir.' });
         }
         const graceMs = 5000; // 5s de margem de segurança para latência e auto-timeout do cliente
+        // Jogador com a conexão caída ganha +2 min para RECONECTAR antes de perder o turno por AFK
+        const afkPlayer = room.players[afkSeat];
+        const reconnectGraceMs = (afkPlayer && afkPlayer.clients && afkPlayer.clients.size === 0) ? 120000 : 0;
         const elapsedMs = Date.now() - Number(room.turnStartedAt);
-        if (elapsedMs < (timerSec * 1000 + graceMs)) {
-          const waitSec = Math.ceil((timerSec * 1000 + graceMs - elapsedMs) / 1000);
-          return sendJson(req, res, 409, { error: `Aguarde ${waitSec}s de margem antes de pular o turno AFK.` });
+        if (elapsedMs < (timerSec * 1000 + graceMs + reconnectGraceMs)) {
+          const waitSec = Math.ceil((timerSec * 1000 + graceMs + reconnectGraceMs - elapsedMs) / 1000);
+          return sendJson(req, res, 409, { error: reconnectGraceMs ? `O oponente está reconectando. Aguarde ${waitSec}s antes de pular o turno.` : `Aguarde ${waitSec}s de margem antes de pular o turno AFK.` });
         }
         if (!room.consecutiveTimeouts) room.consecutiveTimeouts = { 1: 0, 2: 0 };
         room.consecutiveTimeouts[afkSeat] = Number(room.consecutiveTimeouts[afkSeat] || 0) + 1;
